@@ -1,0 +1,15 @@
+/target
+/.tmp
+/data
+/zyxmail.toml
+*.key
+*.pem
+*.redb
+*.log
+
+# Local session state and environment secrets
+/.codex/
+/HANDOFF.md
+.env
+.env.*
+!.env.example
