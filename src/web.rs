@@ -32,7 +32,23 @@ async fn protect(req: Request, next: Next) -> Response {
 async fn index() -> Html<&'static str> {
     Html(include_str!("../web/index.html"))
 }
+fn probes(ready: impl Fn() -> bool + Send + Sync + Clone + 'static) -> Router {
+    Router::new()
+        .route("/livez", get(|| async { StatusCode::OK }))
+        .route(
+            "/readyz",
+            get(move || {
+                std::future::ready(if ready() {
+                    StatusCode::OK
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                })
+            }),
+        )
+}
+
 pub async fn serve(a: App, w: Wire) -> Result<()> {
+    let app = a.clone();
     let router = Router::new()
         .route("/", get(index))
         .route("/admin", get(index))
@@ -57,8 +73,9 @@ pub async fn serve(a: App, w: Wire) -> Result<()> {
         .route("/api/{action}", post(api))
         .route("/file/{id}/{part}", get(download))
         .layer(DefaultBodyLimit::max(a.cfg.limit() * 2 + 4096))
-        .layer(middleware::from_fn(protect))
-        .with_state((a, w.ip, w.secure));
+        .with_state((a, w.ip, w.secure))
+        .merge(probes(move || app.health.ready()))
+        .layer(middleware::from_fn(protect));
     let _ = tokio::time::timeout(
         Duration::from_secs(300),
         hyper::server::conn::http1::Builder::new()
@@ -177,6 +194,14 @@ async fn api(
     };
     match dispatch(&a, ip, &u, &action, p).await {
         Ok(v) => Json(v).into_response(),
+        Err(e) if e.is::<StoreError>() => {
+            let code = match e.downcast_ref::<StoreError>() {
+                Some(StoreError::Busy | StoreError::LeaseLost) => StatusCode::CONFLICT,
+                Some(StoreError::Unavailable) => StatusCode::SERVICE_UNAVAILABLE,
+                _ => StatusCode::BAD_REQUEST,
+            };
+            fail(code, &e.to_string())
+        }
         Err(e) => fail(StatusCode::BAD_REQUEST, &e.to_string()),
     }
 }
@@ -321,7 +346,7 @@ async fn dispatch(a: &App, ip: IpAddr, u: &User, act: &str, p: Value) -> Result<
                 "仅本地域"
             };
             return Ok(
-                json!({"users":users,"jobs":jobs,"uptime":now()-a.started,"route":route,
+                json!({"health":a.health.metrics(),"users":users,"jobs":jobs,"uptime":now()-a.started,"route":route,
                 "inbound_auth":a.cfg.mail_auth.inbound,"dkim":a.mail_auth.signing_domains()}),
             );
         }
@@ -377,17 +402,52 @@ async fn dispatch(a: &App, ip: IpAddr, u: &User, act: &str, p: Value) -> Result<
             a.db.delete_user(&other)?
         }
         "retry" | "cancel" => {
-            let mut j =
-                a.db.jobs()?
-                    .into_iter()
-                    .find(|j| j.id == field("id"))
-                    .context("队列项不存在")?;
-            j.tries = 0;
-            j.next = now();
-            j.error.clear();
-            a.db.job(&j.id, (act == "retry").then_some(&j))?
+            let action = if act == "retry" {
+                QueueAction::Retry
+            } else {
+                QueueAction::Cancel
+            };
+            a.db.manage(field("id"), action)?
         }
         _ => bail!("未知操作"),
     }
     Ok(ok)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use hyper::{body::Body as _, service::Service};
+
+    #[tokio::test]
+    async fn public_probes_return_only_uncached_status() {
+        for ready in [false, true] {
+            let router = probes(move || ready).layer(middleware::from_fn(protect));
+            let service = TowerToHyperService::new(router);
+            for path in ["/livez", "/readyz"] {
+                let request = hyper::Request::builder()
+                    .uri(path)
+                    .body(Body::empty())
+                    .unwrap();
+                let response = service.call(request).await.unwrap();
+                let available = path == "/livez" || ready;
+                assert_eq!(
+                    response.status(),
+                    if available {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    }
+                );
+                assert!(
+                    response.headers()[CACHE_CONTROL]
+                        .to_str()
+                        .unwrap()
+                        .contains("no-store")
+                );
+                assert_eq!(response.body().size_hint().exact(), Some(0));
+            }
+        }
+    }
 }

@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+mod health;
 mod imap;
 mod mail;
 mod mailauth;
@@ -21,7 +22,7 @@ use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
 };
-use store::{Store, User};
+use store::{MailStore, Store, User};
 use tokio::{net::TcpListener, sync::Semaphore};
 use tokio_rustls::TlsAcceptor;
 
@@ -168,6 +169,7 @@ struct Server {
     cfg: Config,
     mail_auth: mailauth::MailAuth,
     db: Store,
+    health: health::Health,
     tls: Option<TlsAcceptor>,
     sessions: Mutex<Sessions>,
     attempts: Mutex<HashMap<IpAddr, (u32, i64)>>,
@@ -334,7 +336,7 @@ async fn main() -> Result<()> {
         let l = TcpListener::bind(addr)
             .await
             .with_context(|| format!("bind {kind} {addr}"))?;
-        listeners.push((kind, l, secure, addr))
+        listeners.push((kind, l, secure))
     }
     ensure!(!listeners.is_empty(), "no listeners");
     let limit = Arc::new(Semaphore::new(cfg.connections));
@@ -349,9 +351,11 @@ async fn main() -> Result<()> {
         pop_locks: Mutex::default(),
         dummy: hash(&token())?,
         started: now(),
+        health: health::Health::default(),
     });
-    for (kind, l, secure, addr) in listeners {
-        println!("{kind}{} {addr}", if secure { "+tls" } else { "" });
+    tokio::spawn(health::monitor(app.clone()));
+    for (kind, l, secure) in listeners {
+        println!("{kind}{} listening", if secure { "+tls" } else { "" });
         let app = app.clone();
         let limit = limit.clone();
         tokio::spawn(async move {
@@ -369,7 +373,7 @@ async fn main() -> Result<()> {
                     if let Err(e) = wire::serve(app, tcp, peer.ip(), kind, secure).await
                         && !e.is::<std::io::Error>()
                     {
-                        eprintln!("{kind} {}: {e}", peer.ip());
+                        eprintln!("{kind}: connection failed");
                     }
                 });
             }

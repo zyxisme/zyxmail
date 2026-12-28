@@ -1,6 +1,6 @@
 use crate::{
     now,
-    store::{Msg, User},
+    store::{MailStore, Msg, User},
     token,
 };
 use anyhow::{Context, Result, ensure};

@@ -1,6 +1,6 @@
 use crate::{
     App,
-    store::{Change, SEEN, User},
+    store::{Change, MailStore, SEEN, User},
     wire::{Wire, plain, split},
 };
 use anyhow::Result;

@@ -1,6 +1,10 @@
 // Outbound connections require verified TLS, including on port 25. Only the
 // explicitly configured smarthost may point at a private address.
-use crate::{App, now, store::Job, wire::Wire};
+use crate::{
+    App, now,
+    store::{Attempt, Claim, Job, QueueStore},
+    wire::Wire,
+};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use hickory_resolver::{
@@ -44,6 +48,21 @@ fn public(ip: IpAddr) -> bool {
         }
     }
 }
+// Never persist peer response text or infer permanence from formatted errors.
+#[derive(Debug)]
+struct SmtpFailure(u16);
+impl std::fmt::Display for SmtpFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SMTP delivery failed")
+    }
+}
+impl std::error::Error for SmtpFailure {}
+
+fn permanent(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<SmtpFailure>()
+        .is_some_and(|v| (500..600).contains(&v.0))
+}
+
 async fn reply(w: &mut Wire, expected: u16) -> Result<String> {
     let mut caps = String::new();
     for _ in 0..100 {
@@ -53,10 +72,7 @@ async fn reply(w: &mut Wire, expected: u16) -> Result<String> {
             .and_then(|v| v.parse::<u16>().ok())
             .context("bad SMTP response")?;
         if code != expected && !(expected == 250 && code == 251) {
-            bail!(
-                "SMTP {code}: {}",
-                s.chars().skip(4).take(140).collect::<String>()
-            )
+            bail!(SmtpFailure(code));
         }
         caps.push_str(s.get(4..).unwrap_or(""));
         caps.push('\n');
@@ -136,13 +152,14 @@ async fn send(a: &App, j: &Job, raw: &[u8], host: &str, addr: SocketAddr) -> Res
     let _ = w.say("QUIT").await;
     Ok(())
 }
-async fn deliver(a: &App, j: &Job) -> Result<()> {
+async fn deliver(a: &App, claim: &std::sync::Arc<Claim>) -> Result<()> {
+    let j = claim.job();
     // Sign a fresh copy once per attempt, before either transport opens a socket.
     // Neither retries nor multiple MX hosts accumulate extra signatures.
     let app = a.clone();
-    let id = j.id.clone();
+    let owned = claim.clone();
     let raw = tokio::task::spawn_blocking(move || -> Result<_> {
-        let mut raw = app.db.spool(&id)?;
+        let mut raw = app.db.spool(&owned)?;
         app.mail_auth.sign(&mut raw)?;
         Ok(raw)
     })
@@ -187,35 +204,35 @@ async fn deliver(a: &App, j: &Job) -> Result<()> {
         for ip in ips.iter().filter(|v| public(*v)).take(4) {
             match send(a, j, &raw, &host, SocketAddr::new(ip, 25)).await {
                 Ok(()) => return Ok(()),
-                Err(e) if e.to_string().starts_with("SMTP 5") => return Err(e),
+                Err(e) if permanent(&e) => return Err(e),
                 Err(e) => last = e,
             }
         }
     }
     Err(last)
 }
-async fn process(a: &App, mut j: Job) -> Result<()> {
-    match timeout(Duration::from_secs(100), deliver(a, &j))
-        .await
-        .unwrap_or_else(|_| Err(anyhow::anyhow!("timeout")))
-    {
-        Ok(()) => a.db.job(&j.id, None),
-        Err(e) => {
-            j.error = e.to_string().chars().take(300).collect();
-            j.tries += 1;
-            j.next = if j.tries >= 12 || j.error.starts_with("SMTP 5") {
-                0
-            } else {
-                now() + (60_i64 << j.tries.min(7))
-            };
-            a.db.job(&j.id, Some(&j))
-        }
-    }
+async fn process(a: &App, id: String) -> Result<()> {
+    let app = a.clone();
+    let Some(claim) = tokio::task::spawn_blocking(move || app.db.claim(&id)).await?? else {
+        return Ok(());
+    };
+    let claim = std::sync::Arc::new(claim);
+    let result = match timeout(Duration::from_secs(100), deliver(a, &claim)).await {
+        Ok(Ok(())) => Attempt::Sent,
+        Ok(Err(e)) if permanent(&e) => Attempt::Permanent,
+        _ => Attempt::Temporary,
+    };
+    let app = a.clone();
+    tokio::task::spawn_blocking(move || app.db.settle(&claim, result)).await??;
+    a.health.record_attempt(result);
+    Ok(())
 }
+
 pub async fn worker(a: App) {
     loop {
-        match a.db.jobs() {
-            Ok(jobs) => {
+        let app = a.clone();
+        match tokio::task::spawn_blocking(move || app.db.jobs()).await {
+            Ok(Ok(jobs)) => {
                 let mut tasks = tokio::task::JoinSet::new();
                 for j in jobs.into_iter().filter(|j| j.next > 0 && j.next <= now()) {
                     if tasks.len() >= 4 {
@@ -223,15 +240,29 @@ pub async fn worker(a: App) {
                     }
                     let a = a.clone();
                     tasks.spawn(async move {
-                        if let Err(e) = process(&a, j).await {
-                            eprintln!("queue: {e}")
+                        if process(&a, j.id).await.is_err() {
+                            eprintln!("queue: processing failed")
                         }
                     });
                 }
                 while tasks.join_next().await.is_some() {}
             }
-            Err(e) => eprintln!("queue: {e}"),
+            _ => eprintln!("queue: scan failed"),
         }
         sleep(Duration::from_secs(5)).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_permanent_smtp_failures_stop_retries() {
+        assert!(permanent(&SmtpFailure(550).into()));
+        assert!(!permanent(&SmtpFailure(451).into()));
+        assert!(!permanent(
+            &std::io::Error::from(std::io::ErrorKind::TimedOut).into()
+        ));
     }
 }

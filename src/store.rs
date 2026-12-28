@@ -1,12 +1,20 @@
 // The account row, mailbox headers, original RFC 5322 bytes and outbound jobs
 // always change in the same redb write transaction. UIDs are per account and
 // never recycled, including across moves between folders.
+mod blobs;
+mod contracts;
+mod queue;
+#[cfg(test)]
+mod tests;
+
 use crate::{
     MIB, mail,
     mailauth::{Assessment, Summary},
     now, token,
 };
 use anyhow::{Context, Result, ensure};
+pub use contracts::{Attempt, Claim, MailStore, QueueAction, QueueStore, StoreError};
+use contracts::{Blob, BlobReader, BlobStore};
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{from_slice, to_vec};
@@ -125,14 +133,14 @@ fn add(tx: &WriteTransaction, u: &mut User, mut msg: Msg, raw: &[u8]) -> Result<
         !u.disabled && u.folders.contains(&msg.folder),
         "用户或文件夹不可用"
     );
-    ensure!(u.used + msg.size <= u.quota_mb * MIB, "邮箱空间不足");
+    ensure!(u.used + msg.size <= u.quota_mb * MIB, StoreError::Quota);
     u.used += msg.size;
     u.count += 1;
     msg.uid = u.next;
     u.next = u.next.checked_add(1).context("UID exhausted")?;
     let k = (u.email.as_str(), msg.uid);
     tx.open_table(META)?.insert(k, to_vec(&msg)?.as_slice())?;
-    tx.open_table(RAW)?.insert(k, raw)?;
+    tx.put_blob(Blob::Message(k), raw)?;
     Ok(msg.uid)
 }
 fn remove(tx: &WriteTransaction, u: &mut User, id: u32) -> Result<()> {
@@ -141,7 +149,7 @@ fn remove(tx: &WriteTransaction, u: &mut User, id: u32) -> Result<()> {
         let m: Msg = from_slice(data.value())?;
         u.used -= m.size;
         u.count -= 1;
-        tx.open_table(RAW)?.remove(k)?;
+        tx.unlink_blob(Blob::Message(k))?;
     }
     Ok(())
 }
@@ -194,14 +202,39 @@ impl Store {
         tx.open_table(RAW)?;
         tx.open_table(QUEUE)?;
         tx.open_table(SPOOL)?;
+        tx.open_table(queue::LEASES)?;
         tx.commit()?;
         Ok(Self(db))
     }
-    pub fn user(&self, email: &str) -> Result<Option<User>> {
+    fn check_tables(&self) -> Result<()> {
+        // Check all required tables without creating or changing any of them.
+        let tx = self.0.begin_read()?;
+        tx.open_table(USERS)?;
+        tx.open_table(META)?;
+        tx.open_table(RAW)?;
+        tx.open_table(QUEUE)?;
+        tx.open_table(SPOOL)?;
+        tx.open_table(queue::LEASES)?;
+        drop(tx);
+        self.0.begin_write()?.abort()?;
+        Ok(())
+    }
+    fn drop_draft(&self, tx: &WriteTransaction, u: &mut User, id: u32) -> Result<()> {
+        ensure!(self.get(u, id)?.0.folder == "Drafts", "草稿不存在");
+        remove(tx, u, id)
+    }
+}
+
+impl MailStore for Store {
+    fn probe(&self) -> Result<()> {
+        self.check_tables()
+            .map_err(|_| StoreError::Unavailable.into())
+    }
+    fn user(&self, email: &str) -> Result<Option<User>> {
         let t = self.0.begin_read()?.open_table(USERS)?;
         Ok(t.get(email)?.map(|v| from_slice(v.value())).transpose()?)
     }
-    pub fn users(&self) -> Result<Vec<User>> {
+    fn users(&self) -> Result<Vec<User>> {
         self.0
             .begin_read()?
             .open_table(USERS)?
@@ -209,13 +242,13 @@ impl Store {
             .map(|r| Ok(from_slice(r?.1.value())?))
             .collect()
     }
-    pub fn active(&self, u: &User) -> bool {
+    fn active(&self, u: &User) -> bool {
         self.user(&u.email)
             .ok()
             .flatten()
             .is_some_and(|a| a.check(u).is_ok())
     }
-    pub fn resolve(&self, addr: &str) -> Result<Option<User>> {
+    fn resolve(&self, addr: &str) -> Result<Option<User>> {
         if let Some(u) = self.user(addr)? {
             return Ok(Some(u));
         }
@@ -231,7 +264,7 @@ impl Store {
         }
         Ok(None)
     }
-    pub fn create(&self, u: User) -> Result<()> {
+    fn create(&self, u: User) -> Result<()> {
         let tx = self.0.begin_write()?;
         ensure!(
             tx.open_table(USERS)?.get(u.email.as_str())?.is_none(),
@@ -241,7 +274,7 @@ impl Store {
         save(&tx, &u)?;
         Ok(tx.commit()?)
     }
-    pub fn edit(&self, expected: &User, f: impl FnOnce(&mut User) -> Result<()>) -> Result<()> {
+    fn edit(&self, expected: &User, f: impl FnOnce(&mut User) -> Result<()>) -> Result<()> {
         let tx = self.0.begin_write()?;
         let mut u = row(&tx, &expected.email)?;
         ensure!(expected.version == u.version, "账号信息已更新，请刷新");
@@ -258,7 +291,7 @@ impl Store {
         save(&tx, &u)?;
         Ok(tx.commit()?)
     }
-    pub fn delete_user(&self, u: &User) -> Result<()> {
+    fn delete_user(&self, u: &User) -> Result<()> {
         let tx = self.0.begin_write()?;
         let mut current = row(&tx, &u.email)?;
         ensure!(
@@ -270,14 +303,13 @@ impl Store {
         }
         for j in self.jobs()? {
             if u.owns(&j.from) {
-                tx.open_table(QUEUE)?.remove(j.id.as_str())?;
-                tx.open_table(SPOOL)?.remove(j.id.as_str())?;
+                queue::cancel(&tx, &j.id)?;
             }
         }
         tx.open_table(USERS)?.remove(u.email.as_str())?;
         Ok(tx.commit()?)
     }
-    pub fn folder(&self, u: &User, old: &str, new: &str) -> Result<()> {
+    fn folder(&self, u: &User, old: &str, new: &str) -> Result<()> {
         let tx = self.0.begin_write()?;
         let mut cur = row(&tx, &u.email)?;
         cur.check(u)?;
@@ -309,7 +341,7 @@ impl Store {
         save(&tx, &cur)?;
         Ok(tx.commit()?)
     }
-    pub fn list(&self, u: &User, folder: Option<&str>) -> Result<Vec<Msg>> {
+    fn list(&self, u: &User, folder: Option<&str>) -> Result<Vec<Msg>> {
         let e = u.email.as_str();
         let t = self.0.begin_read()?.open_table(META)?;
         let mut out = vec![];
@@ -321,16 +353,15 @@ impl Store {
         }
         Ok(out)
     }
-    pub fn get(&self, u: &User, id: u32) -> Result<(Msg, Vec<u8>)> {
+    fn get(&self, u: &User, id: u32) -> Result<(Msg, Vec<u8>)> {
         let tx = self.0.begin_read()?;
         let k = (u.email.as_str(), id);
         let mt = tx.open_table(META)?;
         let m = mt.get(k)?.context("找不到邮件")?;
-        let rt = tx.open_table(RAW)?;
-        let r = rt.get(k)?.context("找不到原文")?;
-        Ok((from_slice(m.value())?, r.value().to_vec()))
+        let raw = tx.read_blob(Blob::Message(k))?;
+        Ok((from_slice(m.value())?, raw))
     }
-    pub fn change(&self, user: &User, ids: &[u32], change: Change<'_>) -> Result<Vec<Msg>> {
+    fn change(&self, user: &User, ids: &[u32], change: Change<'_>) -> Result<Vec<Msg>> {
         let tx = self.0.begin_write()?;
         let mut u = row(&tx, &user.email)?;
         u.check(user)?;
@@ -351,12 +382,7 @@ impl Store {
                     tx.open_table(META)?.insert(k, to_vec(&m)?.as_slice())?;
                 }
                 Change::Copy(dest) | Change::Move(dest) => {
-                    let raw = tx
-                        .open_table(RAW)?
-                        .get(k)?
-                        .context("找不到原文")?
-                        .value()
-                        .to_vec();
+                    let raw = tx.read_blob(Blob::Message(k))?;
                     if matches!(change, Change::Move(_)) {
                         remove(&tx, &mut u, id)?
                     }
@@ -371,7 +397,7 @@ impl Store {
         tx.commit()?;
         Ok(out)
     }
-    pub fn append(
+    fn append(
         &self,
         user: &User,
         folder: &str,
@@ -393,11 +419,7 @@ impl Store {
         tx.commit()?;
         Ok(id)
     }
-    fn drop_draft(&self, tx: &WriteTransaction, u: &mut User, id: u32) -> Result<()> {
-        ensure!(self.get(u, id)?.0.folder == "Drafts", "草稿不存在");
-        remove(tx, u, id)
-    }
-    pub fn deliver(
+    fn deliver(
         &self,
         cfg: &crate::Config,
         source: Delivery<'_>,
@@ -415,17 +437,14 @@ impl Store {
             Delivery::Inbound(Some(check)) => check.header.len(),
             _ => 0,
         };
-        ensure!(raw.len() <= cfg.limit() + auth_size, "邮件过大");
+        ensure!(raw.len() <= cfg.limit() + auth_size, StoreError::TooLarge);
         let submission = matches!(source, Delivery::Submission { .. });
         let mut msg = mail::parse(raw, submission)?;
         let tx = self.0.begin_write()?;
         if let Delivery::Submission { sender: s, draft } = source {
             let mut u = row(&tx, &s.email)?;
             u.check(s)?;
-            ensure!(
-                u.owns(from) && u.owns(&msg.from),
-                "发件地址必须属于当前账号"
-            );
+            ensure!(u.owns(from) && u.owns(&msg.from), StoreError::Sender);
             if let Some(id) = draft {
                 self.drop_draft(&tx, &mut u, id)?;
             }
@@ -472,40 +491,11 @@ impl Store {
                 };
                 tx.open_table(QUEUE)?
                     .insert(j.id.as_str(), to_vec(&j)?.as_slice())?;
-                tx.open_table(SPOOL)?.insert(j.id.as_str(), raw)?;
+                tx.put_blob(Blob::Spool(&j.id), raw)?;
                 queued += 1;
             }
         }
         tx.commit()?;
         Ok(queued)
-    }
-    pub fn jobs(&self) -> Result<Vec<Job>> {
-        self.0
-            .begin_read()?
-            .open_table(QUEUE)?
-            .iter()?
-            .map(|r| Ok(from_slice(r?.1.value())?))
-            .collect()
-    }
-    pub fn spool(&self, id: &str) -> Result<Vec<u8>> {
-        Ok(self
-            .0
-            .begin_read()?
-            .open_table(SPOOL)?
-            .get(id)?
-            .context("队列项不存在")?
-            .value()
-            .to_vec())
-    }
-    pub fn job(&self, id: &str, update: Option<&Job>) -> Result<()> {
-        let tx = self.0.begin_write()?;
-        if let Some(j) = update {
-            ensure!(tx.open_table(QUEUE)?.get(id)?.is_some(), "队列项不存在");
-            tx.open_table(QUEUE)?.insert(id, to_vec(j)?.as_slice())?;
-        } else {
-            tx.open_table(QUEUE)?.remove(id)?;
-            tx.open_table(SPOOL)?.remove(id)?;
-        }
-        Ok(tx.commit()?)
     }
 }

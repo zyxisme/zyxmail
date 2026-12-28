@@ -1,6 +1,6 @@
 use crate::{
     App, mail,
-    store::{Delivery, User},
+    store::{Delivery, MailStore, StoreError, User},
     wire::{Wire, plain, split},
 };
 use anyhow::Result;
@@ -243,11 +243,17 @@ pub async fn serve(a: App, mut w: Wire, submission: bool) -> Result<()> {
                 }
                 match a.db.deliver(&a.cfg, source, &from, &to, &raw) {
                     Ok(_) => "250 2.0.0 Delivered or queued",
-                    Err(e) if e.to_string().contains("空间") => "452 4.2.2 Mailbox full",
-                    Err(e) if e.to_string().contains("发件") => "553 5.7.1 Invalid From",
-                    Err(e) if e.to_string().contains("过大") => "552 Message too large",
-                    Err(e) => {
-                        eprintln!("SMTP delivery: {e}");
+                    Err(e) if e.downcast_ref::<StoreError>() == Some(&StoreError::Quota) => {
+                        "452 4.2.2 Mailbox full"
+                    }
+                    Err(e) if e.downcast_ref::<StoreError>() == Some(&StoreError::Sender) => {
+                        "553 5.7.1 Invalid From"
+                    }
+                    Err(e) if e.downcast_ref::<StoreError>() == Some(&StoreError::TooLarge) => {
+                        "552 Message too large"
+                    }
+                    Err(_) => {
+                        eprintln!("smtp: delivery failed");
                         "451 4.3.0 Delivery failed"
                     }
                 }
