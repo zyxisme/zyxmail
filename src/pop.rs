@@ -5,10 +5,14 @@ use crate::{
 };
 use anyhow::Result;
 use std::collections::HashSet;
-struct Lock(App, String);
+struct Lock(App, String, String);
 impl Drop for Lock {
     fn drop(&mut self) {
-        self.0.pop_locks.lock().unwrap().remove(&self.1);
+        if self.0.db.shared() {
+            let _ = self.0.db.pop_release(&self.2);
+        } else {
+            self.0.pop_locks.lock().unwrap().remove(&self.1);
+        }
     }
 }
 
@@ -18,9 +22,24 @@ pub async fn serve(a: App, mut w: Wire) -> Result<()> {
     let mut user: Option<User> = None;
     let mut items = vec![];
     let mut deleted = HashSet::new();
-    let mut _lock = None;
+    let mut guard: Option<Lock> = None;
     loop {
-        let line = w.read().await?;
+        let line = if let Some(lease) = &guard
+            && a.db.shared()
+        {
+            let read = w.read();
+            tokio::pin!(read);
+            let line = loop {
+                tokio::select! {
+                    result=&mut read=>break result?,
+                    _=tokio::time::sleep(std::time::Duration::from_secs(30))=>a.db.pop_renew(&lease.2)?,
+                }
+            };
+            a.db.pop_renew(&lease.2)?;
+            line
+        } else {
+            w.read().await?
+        };
         let (cmd, arg) = split(&line);
         let cmd = cmd.to_ascii_uppercase();
         if user.as_ref().is_some_and(|u| !a.db.active(u)) {
@@ -43,7 +62,12 @@ pub async fn serve(a: App, mut w: Wire) -> Result<()> {
             }
             "QUIT" => {
                 if let Some(u) = user {
-                    a.db.change(&u, &deleted.into_iter().collect::<Vec<_>>(), Change::Delete)?;
+                    a.db.pop_change(
+                        &guard.as_ref().ok_or(crate::store::StoreError::LeaseLost)?.2,
+                        &u,
+                        &deleted.into_iter().collect::<Vec<_>>(),
+                        Change::Delete,
+                    )?;
                 }
                 return w.say("+OK Bye").await;
             }
@@ -90,11 +114,14 @@ pub async fn serve(a: App, mut w: Wire) -> Result<()> {
                 }
             };
             if let Some(v) = a.login(w.ip, &login, pw).await {
-                if !a.pop_locks.lock().unwrap().insert(v.email.clone()) {
+                let lease = a.db.pop_acquire(&v);
+                if lease.is_err()
+                    || (!a.db.shared() && !a.pop_locks.lock().unwrap().insert(v.email.clone()))
+                {
                     w.say("-ERR [IN-USE] Locked").await?;
                     continue;
                 }
-                _lock = Some(Lock(a.clone(), v.email.clone()));
+                guard = Some(Lock(a.clone(), v.email.clone(), lease?));
                 items = a.db.list(&v, Some("INBOX"))?;
                 user = Some(v);
                 w.say("+OK Mailbox ready").await?;
@@ -171,7 +198,8 @@ pub async fn serve(a: App, mut w: Wire) -> Result<()> {
                                 .sum::<usize>();
                             &raw[..start + len]
                         } else {
-                            a.db.change(
+                            a.db.pop_change(
+                                &guard.as_ref().ok_or(crate::store::StoreError::LeaseLost)?.2,
                                 u,
                                 &[m.uid],
                                 Change::Flags {

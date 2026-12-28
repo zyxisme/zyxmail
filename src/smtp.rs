@@ -192,11 +192,20 @@ pub async fn serve(a: App, mut w: Wire, submission: bool) -> Result<()> {
                     "452 Too many recipients"
                 } else if !a.cfg.local(&addr) && (user.is_none() || !a.cfg.external()) {
                     "550 5.7.1 Relaying denied"
-                } else if a.cfg.local(&addr) && a.db.resolve(&addr)?.is_none_or(|u| u.disabled) {
-                    "550 5.1.1 No such user"
                 } else {
-                    targets.push(addr);
-                    "250 2.1.5 OK"
+                    let recipient = if a.cfg.local(&addr) {
+                        a.db.resolve(&addr).map(|u| u.is_some_and(|u| !u.disabled))
+                    } else {
+                        Ok(true)
+                    };
+                    match recipient {
+                        Err(_) => "451 4.3.0 Delivery failed",
+                        Ok(false) => "550 5.1.1 No such user",
+                        Ok(true) => {
+                            targets.push(addr);
+                            "250 2.1.5 OK"
+                        }
+                    }
                 }
             }
             "DATA" if !targets.is_empty() => {

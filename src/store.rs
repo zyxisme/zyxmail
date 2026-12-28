@@ -3,6 +3,8 @@
 // never recycled, including across moves between folders.
 mod blobs;
 mod contracts;
+mod ha;
+pub use ha::{Backend, HaConfig};
 mod queue;
 #[cfg(test)]
 mod tests;
@@ -117,6 +119,7 @@ pub enum Delivery<'a> {
         draft: Option<u32>,
     },
 }
+const DATABASE_FILE: &str = "zyxmail.redb";
 pub struct Store(Database);
 
 fn row(tx: &WriteTransaction, email: &str) -> Result<User> {
@@ -153,7 +156,7 @@ fn remove(tx: &WriteTransaction, u: &mut User, id: u32) -> Result<()> {
     }
     Ok(())
 }
-fn validate(tx: &WriteTransaction, u: &User) -> Result<()> {
+fn validate_fields(u: &User) -> Result<()> {
     ensure!(mail::valid(&u.email), "地址无效");
     ensure!(
         (1..=1_000_000).contains(&u.quota_mb) && u.used <= u.quota_mb * MIB,
@@ -174,6 +177,10 @@ fn validate(tx: &WriteTransaction, u: &User) -> Result<()> {
             "别名无效"
         );
     }
+    Ok(())
+}
+fn validate(tx: &WriteTransaction, u: &User) -> Result<()> {
+    validate_fields(u)?;
     for r in tx.open_table(USERS)?.iter()? {
         let (_, v) = r?;
         let other: User = from_slice(v.value())?;
@@ -195,7 +202,7 @@ impl Store {
                 .mode(0o700)
                 .create(dir)?;
         }
-        let db = Database::create(dir.join("zyxmail.redb"))?;
+        let db = Database::create(dir.join(DATABASE_FILE))?;
         let tx = db.begin_write()?;
         tx.open_table(USERS)?;
         tx.open_table(META)?;
@@ -225,22 +232,59 @@ impl Store {
     }
 }
 
+fn read_users(db: &impl ReadableDatabase) -> Result<Vec<User>> {
+    db.begin_read()?
+        .open_table(USERS)?
+        .iter()?
+        .map(|r| Ok(from_slice(r?.1.value())?))
+        .collect()
+}
+
+fn read_user(db: &impl ReadableDatabase, email: &str) -> Result<Option<User>> {
+    let t = db.begin_read()?.open_table(USERS)?;
+    Ok(t.get(email)?.map(|v| from_slice(v.value())).transpose()?)
+}
+
+fn read_list(db: &impl ReadableDatabase, u: &User, folder: Option<&str>) -> Result<Vec<Msg>> {
+    let e = u.email.as_str();
+    let t = db.begin_read()?.open_table(META)?;
+    let mut out = vec![];
+    for entry in t.range((e, 0)..=(e, u32::MAX))? {
+        let m: Msg = from_slice(entry?.1.value())?;
+        if folder.is_none_or(|s| s == m.folder) {
+            out.push(m)
+        }
+    }
+    Ok(out)
+}
+
+fn read_get(db: &impl ReadableDatabase, u: &User, id: u32) -> Result<(Msg, Vec<u8>)> {
+    let tx = db.begin_read()?;
+    let k = (u.email.as_str(), id);
+    let mt = tx.open_table(META)?;
+    let m = mt.get(k)?.context("找不到邮件")?;
+    let raw = tx.read_blob(Blob::Message(k))?;
+    Ok((from_slice(m.value())?, raw))
+}
+
+fn read_jobs(db: &impl ReadableDatabase) -> Result<Vec<Job>> {
+    db.begin_read()?
+        .open_table(QUEUE)?
+        .iter()?
+        .map(|r| Ok(from_slice(r?.1.value())?))
+        .collect()
+}
+
 impl MailStore for Store {
     fn probe(&self) -> Result<()> {
         self.check_tables()
             .map_err(|_| StoreError::Unavailable.into())
     }
     fn user(&self, email: &str) -> Result<Option<User>> {
-        let t = self.0.begin_read()?.open_table(USERS)?;
-        Ok(t.get(email)?.map(|v| from_slice(v.value())).transpose()?)
+        read_user(&self.0, email)
     }
     fn users(&self) -> Result<Vec<User>> {
-        self.0
-            .begin_read()?
-            .open_table(USERS)?
-            .iter()?
-            .map(|r| Ok(from_slice(r?.1.value())?))
-            .collect()
+        read_users(&self.0)
     }
     fn active(&self, u: &User) -> bool {
         self.user(&u.email)
@@ -342,24 +386,10 @@ impl MailStore for Store {
         Ok(tx.commit()?)
     }
     fn list(&self, u: &User, folder: Option<&str>) -> Result<Vec<Msg>> {
-        let e = u.email.as_str();
-        let t = self.0.begin_read()?.open_table(META)?;
-        let mut out = vec![];
-        for entry in t.range((e, 0)..=(e, u32::MAX))? {
-            let m: Msg = from_slice(entry?.1.value())?;
-            if folder.is_none_or(|s| s == m.folder) {
-                out.push(m)
-            }
-        }
-        Ok(out)
+        read_list(&self.0, u, folder)
     }
     fn get(&self, u: &User, id: u32) -> Result<(Msg, Vec<u8>)> {
-        let tx = self.0.begin_read()?;
-        let k = (u.email.as_str(), id);
-        let mt = tx.open_table(META)?;
-        let m = mt.get(k)?.context("找不到邮件")?;
-        let raw = tx.read_blob(Blob::Message(k))?;
-        Ok((from_slice(m.value())?, raw))
+        read_get(&self.0, u, id)
     }
     fn change(&self, user: &User, ids: &[u32], change: Change<'_>) -> Result<Vec<Msg>> {
         let tx = self.0.begin_write()?;

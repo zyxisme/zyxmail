@@ -22,7 +22,7 @@ use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
 };
-use store::{MailStore, Store, User};
+use store::{Backend, MailStore, User};
 use tokio::{net::TcpListener, sync::Semaphore};
 use tokio_rustls::TlsAcceptor;
 
@@ -62,6 +62,7 @@ struct Config {
     direct_mx: bool,
     relay: Option<Relay>,
     mail_auth: mailauth::AuthConfig,
+    ha: Option<store::HaConfig>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -98,6 +99,7 @@ impl Default for Config {
             direct_mx: false,
             relay: None,
             mail_auth: mailauth::AuthConfig::default(),
+            ha: None,
         }
     }
 }
@@ -168,9 +170,9 @@ impl Config {
 struct Server {
     cfg: Config,
     mail_auth: mailauth::MailAuth,
-    db: Store,
+    db: Backend,
     health: health::Health,
-    tls: Option<TlsAcceptor>,
+    tls: std::sync::RwLock<Option<TlsAcceptor>>,
     sessions: Mutex<Sessions>,
     attempts: Mutex<HashMap<IpAddr, (u32, i64)>>,
     hashing: Arc<Semaphore>,
@@ -208,6 +210,9 @@ impl Server {
             return None;
         }
         {
+            if !self.db.allow_login(ip).ok()? {
+                return None;
+            }
             let mut map = self.attempts.lock().unwrap();
             map.retain(|_, (_, end)| *end > now());
             if map.len() >= 10000 {
@@ -249,17 +254,28 @@ impl Server {
 async fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     let action = args.first().map(String::as_str).unwrap_or("serve");
-    if !matches!(action, "serve" | "init" | "reset" | "dkim-dns") {
+    let maintenance = matches!(
+        action,
+        "ha-check" | "ha-import" | "ha-verify" | "ha-export" | "ha-gc"
+    );
+    if !maintenance && !matches!(action, "serve" | "init" | "reset" | "dkim-dns") {
         println!(
             "zyxmail [serve | init admin@example.test | reset user@example.test | dkim-dns]\nConfig: ZYX_CONFIG or ./zyxmail.toml. init/reset read ZYX_PASSWORD or one line on stdin."
         );
         return Ok(());
     }
-    let mut cfg = Config::load()?;
+    let mut cfg = Config::load().map_err(|_| anyhow::anyhow!("invalid configuration"))?;
     if action == "dkim-dns" {
         return cfg.mail_auth.print_dns();
     }
-    let db = Store::open(&cfg.data_dir)?;
+    ensure!(
+        !maintenance || (cfg.ha.is_some() && args.len() == 1),
+        "shared backend required"
+    );
+    let db = Backend::open(&cfg)?;
+    if maintenance {
+        return db.maintenance(&cfg, action);
+    }
     if action != "serve" {
         let email = args
             .get(1)
@@ -344,7 +360,7 @@ async fn main() -> Result<()> {
         cfg,
         mail_auth,
         db,
-        tls,
+        tls: std::sync::RwLock::new(tls),
         sessions: Mutex::default(),
         attempts: Mutex::default(),
         hashing: Arc::new(Semaphore::new(3)),
@@ -354,11 +370,12 @@ async fn main() -> Result<()> {
         health: health::Health::default(),
     });
     tokio::spawn(health::monitor(app.clone()));
+    let mut acceptors = tokio::task::JoinSet::new();
     for (kind, l, secure) in listeners {
         println!("{kind}{} listening", if secure { "+tls" } else { "" });
         let app = app.clone();
         let limit = limit.clone();
-        tokio::spawn(async move {
+        acceptors.spawn(async move {
             loop {
                 let Ok((tcp, peer)) = l.accept().await else {
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -379,10 +396,38 @@ async fn main() -> Result<()> {
             }
         });
     }
-    if app.cfg.external() {
-        tokio::spawn(outbound::worker(app));
+    let worker = app
+        .cfg
+        .external()
+        .then(|| tokio::spawn(outbound::worker(app.clone())));
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut term = signal(SignalKind::terminate())?;
+    let mut reload = signal(SignalKind::hangup())?;
+    loop {
+        tokio::select! {
+            _=term.recv()=>break,
+            _=tokio::signal::ctrl_c()=>break,
+            _=reload.recv()=>{
+                match app.cfg.tls() {
+                    Ok(replacement)=>*app.tls.write().unwrap()=replacement,
+                    Err(_)=>eprintln!("TLS reload failed"),
+                }
+            }
+        }
     }
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    tokio::select! {_ = term.recv()=>(), _=tokio::signal::ctrl_c()=>()}
+    app.health.drain();
+    acceptors.shutdown().await;
+    let drained = async {
+        if let Some(task) = worker {
+            let _ = task.await;
+        }
+        let _permits = limit.acquire_many(app.cfg.connections as u32).await;
+    };
+    if tokio::time::timeout(std::time::Duration::from_secs(115), drained)
+        .await
+        .is_err()
+    {
+        eprintln!("drain timeout");
+    }
     Ok(())
 }

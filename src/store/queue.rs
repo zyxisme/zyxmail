@@ -10,7 +10,7 @@ use serde_json::{from_slice, to_vec};
 // Keep lease ownership out of Job: old records remain readable and the management
 // API never serializes a worker's fence. Keep the attempt timeout below the TTL.
 pub(super) const LEASES: TableDefinition<&str, &[u8]> = TableDefinition::new("queue_leases");
-const LEASE_SECONDS: i64 = 150;
+pub(super) const LEASE_SECONDS: i64 = 150;
 
 #[derive(Serialize, Deserialize)]
 struct Lease {
@@ -61,12 +61,7 @@ pub(super) fn cancel(tx: &WriteTransaction, id: &str) -> Result<()> {
 
 impl QueueStore for Store {
     fn jobs(&self) -> Result<Vec<Job>> {
-        self.0
-            .begin_read()?
-            .open_table(QUEUE)?
-            .iter()?
-            .map(|r| Ok(from_slice(r?.1.value())?))
-            .collect()
+        super::read_jobs(&self.0)
     }
 
     fn claim(&self, id: &str) -> Result<Option<Claim>> {
@@ -112,12 +107,7 @@ impl QueueStore for Store {
         } else {
             let mut j = job(&tx, id)?.context(StoreError::LeaseLost)?;
             j.tries = j.tries.saturating_add(1);
-            j.error = if result == Attempt::Permanent {
-                "永久失败"
-            } else {
-                "临时失败"
-            }
-            .into();
+            j.error = failure(result);
             j.next = if j.tries >= 12 || result == Attempt::Permanent {
                 0
             } else {
@@ -148,4 +138,27 @@ impl QueueStore for Store {
         }
         Ok(tx.commit()?)
     }
+}
+
+pub(super) fn failure(result: Attempt) -> String {
+    if result == Attempt::Permanent {
+        "永久失败"
+    } else {
+        "临时失败"
+    }
+    .into()
+}
+
+pub(super) fn drained(tx: &redb::ReadTransaction) -> Result<()> {
+    match tx.open_table(LEASES) {
+        Ok(t) => {
+            for row in t.iter()? {
+                let l: Lease = from_slice(row?.1.value())?;
+                ensure!(l.until <= now(), StoreError::Busy);
+            }
+        }
+        Err(redb::TableError::TableDoesNotExist(_)) => {}
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
 }

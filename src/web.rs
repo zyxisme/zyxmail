@@ -99,6 +99,9 @@ fn sid(headers: &HeaderMap, secure: bool) -> &str {
         .unwrap_or("")
 }
 fn session(a: &App, id: &str) -> Option<User> {
+    if a.db.shared() {
+        return a.db.session(id).ok().flatten();
+    }
     let (email, version, expires) = a.sessions.lock().unwrap().get(id)?.clone();
     if expires <= now() {
         return None;
@@ -174,14 +177,26 @@ async fn api(
             };
             key = token();
             age = 43200;
-            let mut sessions = a.sessions.lock().unwrap();
-            sessions.retain(|_, (_, _, ts)| *ts > now());
-            if sessions.len() >= 10000 {
-                return fail(StatusCode::TOO_MANY_REQUESTS, "会话数量超限");
+            if a.db.shared() {
+                if a.db.save_session(&key, &u, age).is_err() {
+                    return fail(StatusCode::SERVICE_UNAVAILABLE, "storage unavailable");
+                }
+            } else {
+                let mut sessions = a.sessions.lock().unwrap();
+                sessions.retain(|_, (_, _, ts)| *ts > now());
+                if sessions.len() >= 10000 {
+                    return fail(StatusCode::TOO_MANY_REQUESTS, "会话数量超限");
+                }
+                sessions.insert(key.clone(), (u.email, u.version, now() + age));
             }
-            sessions.insert(key.clone(), (u.email, u.version, now() + age));
         }
-        a.sessions.lock().unwrap().remove(id);
+        if a.db.shared() {
+            if !id.is_empty() && a.db.logout(id).is_err() {
+                return fail(StatusCode::SERVICE_UNAVAILABLE, "storage unavailable");
+            }
+        } else {
+            a.sessions.lock().unwrap().remove(id);
+        }
         let cookie = format!(
             "{}zyx={key}; Path=/; HttpOnly; SameSite=Strict; Max-Age={age}{}",
             if secure { "__Host-" } else { "" },
@@ -219,7 +234,7 @@ async fn dispatch(a: &App, ip: IpAddr, u: &User, act: &str, p: Value) -> Result<
             let c = &a.cfg;
             return Ok(
                 json!({"user":public(u),"hostname":c.hostname,"domains":c.domains,"max":c.max_message_mb,
-                "tls":a.tls.is_some(),"ports":{"SMTP":c.smtp,"Submission":c.submission,"IMAP":c.imap,"POP3":c.pop3,"SMTPS":c.smtps,"IMAPS":c.imaps,"POP3S":c.pop3s,"HTTP":c.web,"HTTPS":c.https}}),
+                "tls":a.tls.read().unwrap().is_some(),"ports":{"SMTP":c.smtp,"Submission":c.submission,"IMAP":c.imap,"POP3":c.pop3,"SMTPS":c.smtps,"IMAPS":c.imaps,"POP3S":c.pop3s,"HTTP":c.web,"HTTPS":c.https}}),
             );
         }
         "list" => {

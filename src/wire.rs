@@ -29,7 +29,7 @@ impl Wire {
         self.secure || self.ip.is_loopback()
     }
     pub fn can_tls(&self, a: &App) -> bool {
-        !self.secure && a.tls.is_some()
+        !self.secure && a.tls.read().unwrap().is_some()
     }
     pub fn take(&mut self) -> Result<Socket> {
         ensure!(self.stream.buffer().is_empty(), "unexpected pipelining");
@@ -40,7 +40,7 @@ impl Wire {
         .into_inner())
     }
     pub async fn upgrade(&mut self, a: &App) -> Result<()> {
-        let tls = a.tls.as_ref().context("TLS unavailable")?;
+        let tls = a.tls.read().unwrap().clone().context("TLS unavailable")?;
         self.stream = BufReader::new(Box::new(
             timeout(Duration::from_secs(20), tls.accept(self.take()?)).await??,
         ));

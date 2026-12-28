@@ -1,7 +1,7 @@
 // Outbound connections require verified TLS, including on port 25. Only the
 // explicitly configured smarthost may point at a private address.
 use crate::{
-    App, now,
+    App,
     store::{Attempt, Claim, Job, QueueStore},
     wire::Wire,
 };
@@ -229,18 +229,21 @@ async fn process(a: &App, id: String) -> Result<()> {
 }
 
 pub async fn worker(a: App) {
-    loop {
+    while !a.health.draining() {
         let app = a.clone();
-        match tokio::task::spawn_blocking(move || app.db.jobs()).await {
+        match tokio::task::spawn_blocking(move || app.db.candidates()).await {
             Ok(Ok(jobs)) => {
                 let mut tasks = tokio::task::JoinSet::new();
-                for j in jobs.into_iter().filter(|j| j.next > 0 && j.next <= now()) {
+                for id in jobs {
                     if tasks.len() >= 4 {
                         tasks.join_next().await;
                     }
+                    if a.health.draining() {
+                        break;
+                    }
                     let a = a.clone();
                     tasks.spawn(async move {
-                        if process(&a, j.id).await.is_err() {
+                        if process(&a, id).await.is_err() {
                             eprintln!("queue: processing failed")
                         }
                     });

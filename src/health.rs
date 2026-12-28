@@ -18,6 +18,7 @@ const MAX_AGE: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
 pub struct Health {
+    draining: std::sync::atomic::AtomicBool,
     last_ok: Mutex<Option<Instant>>,
     checks: AtomicU64,
     failures: AtomicU64,
@@ -27,7 +28,17 @@ pub struct Health {
 }
 
 impl Health {
+    pub fn drain(&self) {
+        self.draining
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+    pub fn draining(&self) -> bool {
+        self.draining.load(std::sync::atomic::Ordering::Acquire)
+    }
     pub fn ready(&self) -> bool {
+        if self.draining() {
+            return false;
+        }
         self.last_ok
             .lock()
             .unwrap()
@@ -66,7 +77,7 @@ impl Health {
 }
 
 pub async fn monitor(a: App) {
-    loop {
+    while !a.health.draining() {
         let app = a.clone();
         let start = Instant::now();
         let ok = matches!(
@@ -81,6 +92,16 @@ pub async fn monitor(a: App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn draining_cannot_be_undone_by_a_late_probe() {
+        let h = Health::default();
+        h.record_probe(Instant::now(), true);
+        assert!(h.ready());
+        h.drain();
+        h.record_probe(Instant::now(), true);
+        assert!(!h.ready());
+    }
 
     #[test]
     fn fails_closed_on_startup_failure_and_staleness() {

@@ -19,25 +19,25 @@ impl Drop for Scratch {
     }
 }
 
-fn label() -> String {
+pub(super) fn label() -> String {
     getrandom::u64().unwrap().to_string()
 }
 
-fn domain() -> String {
+pub(super) fn domain() -> String {
     [label(), label()].join(".")
 }
 
-fn address(domain: &str) -> String {
+pub(super) fn address(domain: &str) -> String {
     [label(), domain.to_owned()].join("@")
 }
 
-fn local(db: &Store, cfg: &Config) -> User {
+pub(super) fn local(db: &Store, cfg: &Config) -> User {
     let u = User::new(address(&cfg.domains[0]), token(), token(), false, 1);
     db.create(u.clone()).unwrap();
     u
 }
 
-fn config() -> Config {
+pub(super) fn config() -> Config {
     Config {
         domains: vec![domain()],
         direct_mx: true,
@@ -45,7 +45,12 @@ fn config() -> Config {
     }
 }
 
-fn submit(db: &Store, cfg: &Config, sender: &User, targets: &[String]) -> Result<Vec<u8>> {
+pub(super) fn submit(
+    db: &Store,
+    cfg: &Config,
+    sender: &User,
+    targets: &[String],
+) -> Result<Vec<u8>> {
     // Exercise the write path only. No listeners, worker, DNS or transport.
     let raw = mail_builder::MessageBuilder::new()
         .from(sender.email.as_str())
