@@ -21,6 +21,8 @@ import ssl
 import subprocess as sp
 import sys
 import tempfile
+import hashlib
+import math
 import threading
 import time
 import urllib.parse
@@ -77,7 +79,7 @@ def isolated():
         cfg = re.search(r'fn load\(\).*?match env::var\("([A-Z0-9_]+)"', (ROOT / "src/main.rs").read_text(), re.S)
         env["HA_CONFIG_VAR"] = cfg.group(1)
         result = sp.run(["unshare", "--net", "--mount", "--pid", "--fork", "--kill-child",
-                         sys.executable, __file__, "--child"], env=env, stderr=sp.DEVNULL)
+                         sys.executable, __file__, "--child", *sys.argv[1:]], env=env, stderr=sp.DEVNULL)
         return result.returncode
 
 
@@ -151,6 +153,7 @@ class Objects(http.server.BaseHTTPRequestHandler):
     """Minimal path-style S3 protocol fixture, not a signature or durability oracle."""
     values = {}
     down = False
+    deny_create = False
 
     def log_message(self, *_):
         pass
@@ -174,6 +177,8 @@ class Objects(http.server.BaseHTTPRequestHandler):
             xml.SubElement(listing, "IsTruncated").text = "false"
             return self.reply(200, xml.tostring(listing))
         if self.command == "PUT":
+            if self.deny_create:
+                return self.reply(403)
             if self.headers.get("If-None-Match") != "*" or path.path in self.values:
                 return self.reply(412)
             self.values[path.path] = self.rfile.read(int(self.headers["Content-Length"]))
@@ -301,14 +306,14 @@ def ready(app):
     return request(app, "readyz")[0] == 200
 
 
-def app_config(domain):
+def app_config(domain, socket_dir=SANDBOX):
     ports = {}
     while len(set(ports.values())) != 5:
         ports = {name: free_port() for name in ("submission", "imap", "pop3", "web", "imaps")}
     conf = dict(**ports, bind=LOOP, smtp=0, hostname=domain, domains=[domain],
                 cert="cert", key="key", data_dir=secrets.token_hex())
     pg = os.environ
-    ha = dict(socket_dir=str(SANDBOX), database=pg["PGDATABASE"], role=pg["PGUSER"],
+    ha = dict(socket_dir=str(socket_dir), database=pg["PGDATABASE"], role=pg["PGUSER"],
               pool_size=4, port=int(pg["PGPORT"]), endpoint=pg["HA_ENDPOINT"],
               bucket=pg["HA_BUCKET"], region=pg["HA_REGION"])
 
@@ -326,6 +331,230 @@ def launch(app, key):
     app["process"] = sp.Popen(["./server", "serve"], env=env,
                               stdout=sp.DEVNULL, stderr=sp.DEVNULL)
     poll(lambda: ready(app))
+
+
+# Optional isolated rehearsal: three application processes, three physical
+# PostgreSQL copies. All share a host; this is not a multi-zone RTO test.
+def pg_value(node, sql):
+    return run("psql", "-XAtqw", "-v", "ON_ERROR_STOP=1", env=node,
+               input=sql.encode(), timeout=8).strip()
+
+
+def pg_ctl(node, *args):
+    require(os.getpid() == 1 and os.geteuid() != 0)
+    require(Path(node["PGDATA"]).resolve().is_relative_to(SANDBOX.resolve()))
+    run("pg_ctl", "-w", *args, env=node, timeout=35)
+
+
+def pg_settings(node, text):
+    with (Path(node["PGDATA"]) / "postgresql.conf").open("a") as cfg:
+        cfg.write("\n" + text + "\n")
+
+
+def follow(node, upstream):
+    # Both the role and the local socket directory come from sandbox().
+    conn = " ".join(name + "=" + upstream[var] for name, var in (
+        ("host", "PGHOST"), ("port", "PGPORT"), ("user", "PGUSER")))
+    pg_settings(node, f"primary_conninfo = '{conn}'\nrecovery_target_timeline = 'latest'")
+    pg_ctl(node, "-l", str(Path(node["PGDATA"]).parent / "standby.log"), "start")
+    poll(lambda: pg_value(node, "SELECT pg_is_in_recovery()") == b"t", 20)
+
+
+def clone_standby(upstream, nodes):
+    base = Path(tempfile.mkdtemp(dir=SANDBOX))
+    data = base / "data"
+    data.mkdir()
+    node = dict(upstream, PGHOST=str(base), PGDATA=str(data))
+    nodes.append(node)
+    run("pg_basebackup", "--no-password", "--checkpoint=fast", "--wal-method=stream",
+        "--pgdata=.", cwd=data, env=upstream, timeout=60)
+    (data / "standby.signal").touch()
+    pg_settings(node, f"unix_socket_directories = '{base}'")
+    follow(node, upstream)
+    return node
+
+
+def synced(leader, count):
+    # This is a controlled manual failover, not an election algorithm.
+    sql = ("SELECT count(*) FROM pg_stat_replication "
+           "WHERE state='streaming' AND sync_state='quorum'")
+    poll(lambda: pg_value(leader, sql) == str(count).encode(), 30)
+    require(pg_value(leader, "SHOW synchronous_commit") == b"on")
+
+
+def route_to(route, node):
+    # The previous writer is already stopped. Some mounted test volumes
+    # do not support rename of symlinks; a short fail-closed gap is safe.
+    route.unlink(missing_ok=True)
+    route.symlink_to(node["PGHOST"], target_is_directory=True)
+    require(route.resolve(strict=True) == Path(node["PGHOST"]).resolve())
+
+
+def switch_database(leader, candidate, remaining, route, survivors):
+    # Require a known replay point on both backups before stopping the writer.
+    fence = pg_value(leader, "SELECT pg_current_wal_flush_lsn()")
+    require(re.fullmatch(rb"[0-9A-F]+/[0-9A-F]+", fence))
+    caught_up = "SELECT pg_last_wal_replay_lsn() >= '%s'::pg_lsn" % fence.decode()
+    for follower in (candidate, remaining):
+        poll(lambda: pg_value(follower, caught_up) == b"t", 20)
+    pg_ctl(leader, "-m", "immediate", "stop")
+    require(sp.run(["pg_ctl", "status"], env=leader, capture_output=True,
+                   timeout=5).returncode == 3)
+    poll(lambda: all(not ready(app) for app in survivors), 30)
+    require(pg_value(candidate, caught_up) == b"t")
+    pg_ctl(remaining, "-m", "fast", "stop")
+    pg_ctl(candidate, "promote")
+    poll(lambda: pg_value(candidate, "SELECT NOT pg_is_in_recovery()") == b"t", 15)
+    follow(remaining, candidate)
+    synced(candidate, 1)
+    route_to(route, candidate)
+    poll(lambda: all(ready(app) for app in survivors), 45)
+
+
+def mailbox_check(app, login, password, expected):
+    # Compare the entire mailbox, never print raw messages or fingerprints.
+    with imaplib.IMAP4(LOOP, app["imap"], timeout=12) as client:
+        client.login(login, password)
+        status, counts = client.select()
+        require(status == "OK" and int(counts[0]) == expected)
+        validity = client.response("UIDVALIDITY")[1][0]
+        require(validity and int(validity) > 0)
+        result = []
+        for seq in range(1, expected + 1):
+            status, parts = client.fetch(str(seq), "(UID RFC822)")
+            require(status == "OK" and isinstance(parts[0], tuple))
+            header, body = parts[0]
+            uid = re.search(rb"\bUID (\d+)\b", header)
+            require(uid and body)
+            result.append((int(uid[1]), hashlib.sha256(body).digest()))
+        require(len({uid for uid, _ in result}) == expected)
+        return validity, result
+
+
+def stable_window(apps, session):
+    # Observe readiness and shared login only, not a full protocol RTO.
+    start = time.monotonic()
+    while True:
+        for app in apps:
+            require(ready(app) and request(app, "me", {}, session)[0] == 200)
+        elapsed = time.monotonic() - start
+        if elapsed >= 60:
+            return
+        time.sleep(min(5, 60 - elapsed))
+
+
+def failover(key, domain, credentials, submit, baseline_env):
+    require(os.getpid() == 1 and os.geteuid() != 0 and Path.cwd() == SANDBOX)
+    require([n for _, n in socket.if_nameindex()] == ["lo"])
+    leader = os.environ.copy()
+    require(Path(leader["PGHOST"]) == SANDBOX and Path(leader["PGDATA"]).parent == SANDBOX)
+    require(pg_value(leader, "SHOW listen_addresses") == b"")
+    login, password = credentials["email"], credentials["password"]
+    nodes, apps = [leader], []
+    try:
+        stage("check stale export")
+        run("./server", "ha-check", env=baseline_env, timeout=20)
+        require(sp.run(["./server", "ha-verify"], env=baseline_env, capture_output=True,
+                       timeout=30).returncode != 0)
+        stage("replication setup")
+        # Copy quorum settings into both physical backups. Activate only
+        # once the first two followers have been provisioned.
+        pg_settings(leader, "synchronous_commit = on\nsynchronous_standby_names = 'ANY 1 (*)'")
+        followers = [clone_standby(leader, nodes) for _ in range(2)]
+        pg_ctl(leader, "reload")
+        synced(leader, 2)
+        route = SANDBOX / "writer"
+        route_to(route, leader)
+        for _ in range(3):
+            apps.append(app_config(domain, route))
+            launch(apps[-1], key)
+        status, session = request(apps[0], "login", credentials)
+        require(status == 200 and session)
+        stage("replicas baseline")
+        stable_window(apps, session)
+        count = 2  # two successful submissions in replicas()
+        previous = mailbox_check(apps[0], login, password, count)
+        stage("object write denied")
+        Objects.deny_create = True
+        try:
+            try:
+                submit(apps[1])
+            except smtplib.SMTPDataError as error:
+                require(400 <= error.smtp_code < 500)
+            else:
+                raise AssertionError
+            require(all(ready(app) for app in apps))
+        finally:
+            Objects.deny_create = False
+        require(mailbox_check(apps[2], login, password, count) == previous)
+
+        for index, lost in enumerate(apps):
+            stage("replication check")
+            survivors = [app for app in apps if app is not lost]
+            submit(lost)
+            count += 1
+            before = mailbox_check(survivors[0], login, password, count)
+            require(before[0] == previous[0] and before[1][:-1] == previous[1])
+            stage("primary switch")
+            started = time.monotonic()
+            lost["process"].kill()
+            lost["process"].wait(10)
+            candidate, remaining = followers
+            switch_database(leader, candidate, remaining, route, survivors)
+            leader = candidate
+            stage("recovery check")
+            require(mailbox_check(survivors[1], login, password, count) == before)
+            submit(survivors[1])
+            count += 1
+            previous = mailbox_check(survivors[0], login, password, count)
+            require(previous[0] == before[0] and previous[1][:-1] == before[1])
+            with closing(poplib.POP3(LOOP, survivors[1]["pop3"], timeout=10)) as client:
+                client.user(login)
+                client.pass_(password)
+                require(client.stat()[0] == count)
+                client.quit()
+            stable_window(survivors, session)
+            print("local switch seconds", math.ceil(time.monotonic() - started), flush=True)
+            stage("standby rejoin")
+            followers = [remaining, clone_standby(leader, nodes)]
+            synced(leader, 2)
+            launch(lost, key)
+            require(mailbox_check(lost, login, password, count) == previous)
+            print("local switch passed", index + 1, flush=True)
+
+        stage("offline export")
+        for app in apps:
+            app["process"].terminate()
+        for app in apps:
+            require(app["process"].wait(20) == 0)
+        cfg = Path(apps[0]["config"])
+        env = dict(os.environ)
+        env[key] = str(cfg)
+        for command in ("ha-check", "ha-export", "ha-verify"):
+            run("./server", command, env=env, timeout=60)
+        require(sp.run(["./server", "ha-export"], env=env, capture_output=True,
+                       timeout=30).returncode != 0)
+        run("./server", "ha-verify", env=env, timeout=60)
+        # All shared processes and database writers stop before redb starts.
+        pg_ctl(leader, "-m", "fast", "stop")
+        for follower in followers:
+            pg_ctl(follower, "-m", "fast", "stop")
+        stage("offline recovery")
+        cfg.write_text(cfg.read_text().split("[ha]")[0])
+        launch(apps[0], key)
+        require(mailbox_check(apps[0], login, password, count) == previous)
+        apps[0]["process"].terminate()
+        require(apps[0]["process"].wait(20) == 0)
+        print("offline recovery passed", count, flush=True)
+    finally:
+        for app in apps:
+            process = app.get("process")
+            if process and process.poll() is None:
+                process.kill()
+                process.wait(10)
+        for node in reversed(nodes):
+            if (Path(node["PGDATA"]) / "postmaster.pid").exists():
+                pg_ctl(node, "-m", "immediate", "stop")
 
 
 def replicas(key, domain):
@@ -439,6 +668,9 @@ def replicas(key, domain):
         message = submit(b)
         launch(a, key)
         select(a, 2)
+        # The TLS reload exercise rotates the CA and deliberately breaks
+        # the key. Restore the initial test trust chain for new processes.
+        initial_tls = {p: p.read_bytes() for p in map(Path, ("ca", "cert", "key"))}
         stage("certificate reload")
         original = tls_cert(b)
         certificate()
@@ -459,6 +691,10 @@ def replicas(key, domain):
         select(b, 2)
         b["process"].terminate()
         require(b["process"].wait(10) == 0)
+        if "--failover" in sys.argv:
+            for path, content in initial_tls.items():
+                path.write_bytes(content)
+            failover(key, domain, credentials, submit, env)
     finally:
         for app in (a, b):
             proc = app.get("process")
@@ -470,9 +706,9 @@ def replicas(key, domain):
 
 if __name__ == "__main__":
     try:
-        if sys.argv[1:] == ["--child"]:
+        if sys.argv[1:] in (["--child"], ["--child", "--failover"]):
             child()
-        elif not sys.argv[1:]:
+        elif sys.argv[1:] in ([], ["--failover"]):
             sys.exit(isolated())
         else:
             raise RuntimeError()
