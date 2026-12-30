@@ -89,6 +89,31 @@ const mobile = matchMedia('(max-width: 820px)');
 const confirmBox = $('#confirm');
 const toastBox = $('#toast');
 
+// Chrome 99 has no dynamic viewport units. Track the visible height on mobile.
+if (!CSS.supports('height', '100dvh')) {
+  const viewport = document.documentElement;
+  const fitViewport = () => viewport.style.setProperty('--viewport-height', viewport.clientHeight + 'px');
+  fitViewport();
+  window.addEventListener('resize', fitViewport);
+}
+
+// Measure the actual table area, which changes when the detail panel opens.
+const tableLayout = new ResizeObserver(([{ target, contentRect }]) => {
+  target.classList.toggle('table-compact', contentRect.width <= 680);
+  target.classList.toggle('table-narrow', contentRect.width <= 420);
+});
+
+function syncScrollLock() {
+  document.body.classList.toggle('scroll-locked', !!$('dialog[open], .expanded'));
+}
+
+function showModal(box) {
+  box.showModal();
+  syncScrollLock();
+}
+dialog.addEventListener('close', syncScrollLock);
+confirmBox.addEventListener('close', syncScrollLock);
+
 function toast(message, bad = false) {
   (dialog.open ? dialog : document.body).append(toastBox);
   toastBox.textContent = message;
@@ -106,7 +131,7 @@ function confirmAction(title, message, action, danger = true) {
   accept.textContent = action;
   accept.className = danger ? 'danger' : 'primary';
   confirmBox.returnValue = 'cancel';
-  confirmBox.showModal();
+  showModal(confirmBox);
   $('[value="cancel"]', confirmBox).focus();
   return new Promise(resolve => {
     confirmBox.onclose = () => resolve(confirmBox.returnValue === 'accept');
@@ -137,6 +162,8 @@ async function api(act, params = {}) {
 }
 
 function login() {
+  tableLayout.disconnect();
+  menu(false, false);
   me = info = stats = list = current = opened = null;
   viewRequest++;
   detailRequest++;
@@ -215,6 +242,10 @@ async function boot() {
   $('.top .menu').setAttribute('aria-controls', 'rail');
   $('.top .menu').setAttribute('aria-expanded', 'false');
   $('#query').oninput = () => searchChanged();
+  if (admin) {
+    tableLayout.disconnect();
+    tableLayout.observe($('.results'));
+  }
   navigate(admin ? page : box, false);
   if (!admin && messageId()) openMessage(messageId());
   if (!admin) pollTimer = setInterval(() => {
@@ -228,11 +259,23 @@ function menu(show, restore = true) {
   $('.shell').classList.toggle('expanded', show);
   $('.scrim').hidden = !show;
   $('.top .menu').setAttribute('aria-expanded', String(show));
-  $('.top').inert = $('#workspace').inert = show;
+  syncScrollLock();
   if (show) $('.menu', rail).focus();
-  else if (restore && mobile.matches) $('.top .menu').focus();
+  for (const region of [$('.top'), $('#workspace')]) {
+    if ('inert' in region) region.inert = show;
+    else if (show) region.setAttribute('aria-hidden', 'true');
+    else region.removeAttribute('aria-hidden');
+  }
+  if (!show && restore && mobile.matches) $('.top .menu').focus();
 }
 mobile.onchange = () => menu(false, false);
+
+// Old Chromium ignores inert. Guard focus even when a refresh replaces controls.
+if (!('inert' in HTMLElement.prototype)) {
+  document.addEventListener('focusin', e => {
+    if (e.target.closest('.expanded .top, .expanded #workspace')) $('#rail .menu').focus();
+  });
+}
 
 function sidebar() {
   const navList = $('nav');
@@ -567,7 +610,7 @@ function modal(title, body, foot = '', action = null, kind = '') {
     <p class="form-error" role="alert" hidden></p>
     ${foot ? `<div class="actions end footer">${foot}</div>` : ''}
   </form>`;
-  if (!dialog.open) dialog.showModal();
+  if (!dialog.open) showModal(dialog);
   ($('[autofocus],input:not([readonly]),select', dialog) || $('[data-act="close"]', dialog)).focus();
 }
 async function closeDialog() {
@@ -796,10 +839,14 @@ function detailContent(row, index) {
     <div class="actions">${btn('retry', 'refresh', '重试', '', index)}${btn('cancel', '', '取消投递', 'error', index)}</div>`;
 }
 let tableScroll = 0;
+function setDetailVisible(panel, visible) {
+  panel.hidden = !visible;
+  panel.parentElement.classList.toggle('has-detail', visible);
+}
 function closeDetail(restore = true) {
   selected = null;
   const panel = $('.detail');
-  panel.hidden = true;
+  setDetailVisible(panel, false);
   panel.replaceChildren();
   const origin = $('[data-act="detail"][aria-expanded="true"]');
   origin?.setAttribute('aria-expanded', 'false');
@@ -824,7 +871,7 @@ function openDetail(index) {
 }
 function renderDetail(row) {
   const panel = $('.detail');
-  panel.hidden = false;
+  setDetailVisible(panel, true);
   panel.innerHTML = `<div class="stack">${detailContent(row, stats[page].indexOf(row))}</div>`;
 }
 
@@ -841,7 +888,7 @@ function renderAdmin() {
   $('.tools').hidden = page === 'server';
   if (page === 'server') {
     $('.rows').innerHTML = serverSettings();
-    panel.hidden = false;
+    setDetailVisible(panel, true);
     panel.innerHTML = '<section class="stack" id="software-update"></section>';
     showUpdate($('#software-update'), stats.update);
     return;
@@ -944,7 +991,17 @@ document.addEventListener('change', e => {
   renderMail();
 });
 document.addEventListener('keydown', e => {
-  if (dialog.open || confirmBox.open || e.key !== 'Escape') return;
+  if (dialog.open || confirmBox.open) return;
+  if (e.key === 'Tab' && $('.expanded')) {
+    const stops = $$('#rail :is(a[href], button:enabled)').filter(el => el.getClientRects().length);
+    const first = stops[0], last = stops.at(-1);
+    if (first && document.activeElement === (e.shiftKey ? first : last)) {
+      e.preventDefault();
+      (e.shiftKey ? last : first).focus();
+    }
+    return;
+  }
+  if (e.key !== 'Escape') return;
   if ($('.expanded')) menu(false);
   else if (opened) backToList();
   else if (selected !== null) closeDetail();

@@ -7,6 +7,7 @@ ZyxMail 是一个单体 Rust 邮件服务器：同一个二进制同时提供 SM
 ## 能力概览
 
 - SMTP 收信、Submission 提交、IMAP 读信、POP3 兼容和 Webmail。
+- Web 前端兼容目标为 Chrome 99 及以上版本；日常使用建议选择仍在接收安全更新的浏览器。
 - 本地单机存储；可选 PostgreSQL 元数据和 S3 兼容对象存储共享后端。
 - TLS 监听、SIGHUP 证书重载、账户级配额、出站队列和可选 SMTP 中继。
 - 可选 SPF、DKIM、DMARC 入站校验，以及按托管域签署外发邮件。
