@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - 'v*.*.*'
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -18,6 +19,10 @@ jobs:
           fetch-depth: 0
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - name: Install musl linker
+        run: sudo apt-get update && sudo apt-get install --yes musl-tools
       - name: Build release binary
         run: cargo build --locked --release
       - name: Package binary and checksum
@@ -25,7 +30,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          cp target/release/zyxmail dist/zyxmail-linux-x86_64
+          cp target/x86_64-unknown-linux-musl/release/zyxmail dist/zyxmail-linux-x86_64
           cp README.md dist/README.md
           archive="zyxmail-${GITHUB_REF_NAME}-linux-x86_64.tar.gz"
           tar -C dist -czf "dist/${archive}" zyxmail-linux-x86_64 README.md
