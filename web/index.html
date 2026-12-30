@@ -1,51 +1,30 @@
 <!doctype html>
 <html lang="zh-CN">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="theme-color" content="#f4f7ff">
-<title>ZyxMail · 邮箱</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%233f63ef'/%3E%3Cpath fill='white' d='M4 11L28 6 19 27 15 17 24 9 13 15Z'/%3E%3C/svg%3E">
-<link rel="stylesheet" href="/style.css">
-<script src="/app.js" defer></script>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#124FCE">
+  <title>ZyxMail · 邮箱</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
 </head>
 <body>
-<svg aria-hidden="true" class="symbols" xmlns="http://www.w3.org/2000/svg">
-<defs>
- <linearGradient id="sky" x2="0" y2="1"><stop stop-color="#d6e6ff"/><stop offset=".59" stop-color="#f6f8ff"/><stop offset="1" stop-color="#e6e6ff"/></linearGradient>
- <linearGradient id="far" x2=".74" y2=".7"><stop stop-color="#87b5ff"/><stop offset="1" stop-color="#e7f0ff"/></linearGradient>
- <linearGradient id="near" x2=".9" y2=".33"><stop stop-color="#315ee4"/><stop offset="1" stop-color="#94c8ff"/></linearGradient>
- <linearGradient id="water" x2=".24" y2="1"><stop stop-color="#d5ecff"/><stop offset="1" stop-color="#6794fe"/></linearGradient>
- <linearGradient id="wing" x2="1" y2="1"><stop stop-color="#729cff"/><stop offset="1" stop-color="#1b4ae9"/></linearGradient>
- <symbol id="flight" viewBox="0 0 360 250">
-   <path d="M6 188c70 44 180 46 171-9-12-67-99 0-21 18 22 5 53-19 76-45" fill="none" stroke="#6b92f3" stroke-width="2.5" stroke-dasharray="7 7" stroke-linecap="round"/>
-   <path d="m108 86 217-56-99 155-39-65Z" fill="url(#wing)"/>
-   <path d="m186 119-5 52 31-17 113-124Z" fill="#2340bb"/>
-   <path d="m186 119-5 52 20-45 124-96Z" fill="#b5d2ff"/>
-   <path d="m108 86 217-56-139 89Z" fill="#638ffe"/>
-   <path d="m109 86 216-56-139 89Z" fill="url(#wing)"/>
-   <g fill="#779cff"><path d="m80 92 3 9 9 3-9 3-3 9-3-9-9-3 9-3zM303 138l3 8 8 3-8 3-3 8-3-8-8-3 8-3z"/><circle cx="158" cy="48" r="3"/><circle cx="269" cy="187" r="4"/></g>
- </symbol>
- <symbol id="scene" viewBox="0 0 640 840" preserveAspectRatio="xMidYMid slice">
-   <path fill="url(#sky)" d="M0 0h640v840H0z"/>
-   <circle cx="468" cy="441" r="88" fill="#fff" opacity=".64"/>
-   <path d="M0 401q20-28 56-18c7-36 69-54 88-10q19-8 36 10h60q-161 21-240 18M395 287h86q5-23 34-19 35-60 85-3 34-6 43 22Z" fill="#fff" opacity=".7"/>
-   <path d="m0 500 89-83 60 47 65-33 63 50 58-24 105 55 69-61 43 17 88-97v273H0Z" fill="url(#far)"/>
-   <path d="m0 398 140 100 53-14 44 32 120 32 112-24 92-62 79-35v181H0Z" fill="url(#near)" opacity=".55"/>
-   <path d="M0 524q213 43 413 21l227-28v323H0Z" fill="url(#water)"/>
-   <path d="M640 457q-113 28-142 63l-113 38 255 8Z" fill="url(#near)"/>
-   <path d="M0 445q105 30 149 73l114 28 82 30L0 595Z" fill="url(#near)"/>
-   <path d="M640 484q-96 59-120 71l-119 31 239 62Z" fill="#5d8ef4"/>
-   <path d="M0 510q75 18 114 59l124 39L0 661Z" fill="#446fe3"/>
-   <g stroke="#fff" stroke-width="3" opacity=".7" stroke-linecap="round"><path d="M220 604h122m-37-11h37m16 19h63m-70 10h30m-255 51h239m-12 31h101m18-55h106m-313-2h42"/></g>
-   <path d="M640 572Q559 627 480 645l-68 17 99 11-12 21-154 56L0 840h640Z" fill="url(#near)"/>
-   <path d="M0 572q37 42 119 68l77 16-68 21-62 16 148 47 137 13 217 87H0Z" fill="#315dd8"/>
-   <path d="M0 671q139 108 303 114l192 55H0Z" fill="#1f44bb"/>
-   <path d="M640 682q-75 62-246 96l-180 62h426Z" fill="#244fcb"/>
-   <use href="#flight" x="109" y="137" width="385" height="284"/>
- </symbol>
-</defs></svg>
-<main id="app"><div class="loading">ZyxMail</div></main>
-<dialog id="dialog"></dialog>
-<div id="toast" role="status" aria-live="polite" hidden></div>
-</body></html>
+  <div id="app">
+    <main class="entry"><p role="status">正在打开邮箱…</p></main>
+    <noscript>请开启 JavaScript 后重新加载。</noscript>
+  </div>
+  <dialog id="dialog" aria-labelledby="dialog-title"></dialog>
+  <dialog id="confirm" aria-labelledby="confirm-title" aria-describedby="consequence">
+    <form method="dialog" class="stack">
+      <h2 id="confirm-title"></h2>
+      <p id="consequence"></p>
+      <div class="actions end">
+        <button value="cancel" autofocus>取消</button>
+        <button value="accept"></button>
+      </div>
+    </form>
+  </dialog>
+  <div id="toast" role="status" hidden></div>
+</body>
+</html>

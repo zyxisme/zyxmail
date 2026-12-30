@@ -25,324 +25,1047 @@ const paths={
  read:'M3 9l9-6 9 6v11H3z M3 9l9 6 9-6'
 };
 const icon=k=>`<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="${paths[k]}"/></svg>`;
-const brand='<div class="brand"><svg viewBox="0 0 36 36"><rect width="36" height="36" rx="11" fill="url(#wing)"/><path d="M5 13 30 7 20 30 16 19 26 10 14 17Z" fill="white"/></svg>ZyxMail</div>';
-const ib=(act,k,title,arg='',cls='')=>`<button type="button" class="ib ${cls}" data-act="${act}" data-arg="${esc(arg)}" title="${esc(title)}" aria-label="${esc(title)}">${icon(k)}</button>`;
-const btn=(act,k,title,cls='btn',arg='')=>`<button type="button" class="${cls}" data-act="${act}" data-arg="${esc(arg)}">${k?icon(k):''}${esc(title)}</button>`;
-const nav=(act,k,name,arg='',active=false,count=0)=>`<button class="nav ${active?'active':''}" data-act="${act}" data-arg="${esc(arg)}">${icon(k)}<span class="clip grow">${esc(name)}</span>${count?`<span class="count">${count}</span>`:''}</button>`;
-const avatar=(s='?')=>`<span class="ava av${(s.charCodeAt(0)||0)%5}">${esc(Array.from(s.trim())[0]?.toUpperCase()||'?')}</span>`;
-const size=n=>n>=1073741824?(n/1073741824).toFixed(2)+' GB':n>=1048576?(n/1048576).toFixed(1)+' MB':n>=1024?Math.ceil(n/1024)+' KB':n+' B';
-const stamp=t=>new Date(t*1000).toLocaleString('zh-CN',{hour12:false});
-const short=t=>{let d=new Date(t*1000);return d.toDateString()===new Date().toDateString()?d.toTimeString().slice(0,5):d.getMonth()+1+'月'+d.getDate()+'日'};
-const empty=(title,text)=>`<div class="empty"><svg viewBox="0 0 360 250"><use href="#flight"/></svg><h3>${esc(title)}</h3><p>${esc(text)}</p></div>`;
-const meter=u=>`<progress value="${u.used}" max="${u.quota_mb*1048576}"></progress><small>${size(u.used)} / ${size(u.quota_mb*1048576)}</small>`;
-const search=(id,placeholder)=>`<label class="search">${icon('search')}<input type="search" id="${id}" placeholder="${placeholder}"></label>`;
-const input=(label,name,val='',type='text',extra='')=>`<label>${label}<span class="field"><input name="${name}" type="${type}" value="${esc(val)}" ${extra}></span></label>`;
-const folders={INBOX:['收件箱','inbox'],Starred:['星标邮件','star'],Sent:['已发送','send'],Drafts:['草稿箱','draft'],Archive:['归档','archive'],Junk:['垃圾邮件','junk'],Trash:['已删除','trash']};
-let me,info,box='INBOX',list,current,chosen=new Set(),unread=false,offset=0,query='',page='users',stats;
-let timer,notice,loading=0,reading=0;
-function toast(msg,bad=false){
- let t=$('#toast'); if(dialog.open)dialog.append(t);else document.body.append(t);
- t.textContent=msg;t.className=bad?'bad':'';t.hidden=false;clearTimeout(notice);notice=setTimeout(()=>t.hidden=true,3400);
+
+const brand = `<div class="brand">
+  <svg viewBox="0 0 32 32" aria-hidden="true">
+    <path fill="currentColor" d="M0 4h32v24H0z"/>
+    <path fill="none" stroke="var(--mark)" stroke-width="3" d="m0 6 16 12L32 6"/>
+  </svg>ZyxMail</div>`;
+const PAGE_SIZE = 50;
+const folders = {
+  INBOX: ['收件箱', 'inbox'], Starred: ['星标邮件', 'star'], Sent: ['已发送', 'send'],
+  Drafts: ['草稿箱', 'draft'], Archive: ['归档', 'archive'], Junk: ['垃圾邮件', 'junk'], Trash: ['已删除', 'trash']
+};
+const pages = { users: ['用户管理', 'users'], jobs: ['投递队列', 'send'], server: ['服务配置', 'server'] };
+const folderName = id => Object.hasOwn(folders, id) ? folders[id][0] : id;
+const stamp = t => new Date(t * 1000).toLocaleString('zh-CN', { hour12: false });
+function short(t) {
+  const date = new Date(t * 1000), today = new Date();
+  if (date.toDateString() === today.toDateString()) return date.toTimeString().slice(0, 5);
+  const year = date.getFullYear() === today.getFullYear() ? '' : date.getFullYear() + '/';
+  return year + (date.getMonth() + 1) + '/' + date.getDate();
 }
-dialog.addEventListener('close',()=>{if($('#toast',dialog))document.body.append($('#toast'));});
-async function api(act,params={}){
- const r=await fetch('/api/'+act,{method:'POST',headers:{'Content-Type':'application/json','X-Zyx':'1'},body:JSON.stringify(params)});
- const v=await r.json().catch(()=>({error:r.status===413?'邮件过大':'请求失败：'+r.status}));
- if(r.status===401&&act!=='login'){login();throw Error('请登录')}
- if(!r.ok)throw Error(v.error||'服务暂不可用');return v;
+function size(bytes) {
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let i = 0;
+  while (bytes >= 1024 && i < units.length - 1) { bytes /= 1024; i++; }
+  return Number(bytes.toFixed(i ? 2 : 0)) + ' ' + units[i];
 }
-function login(){
- me=null;clearInterval(timer);if(dialog.open)dialog.close();
- document.title='ZyxMail · '+(admin?'管理后台':'登录邮箱');
- root.innerHTML=`<section class="login"><div class="poster"><svg class="scene" viewBox="0 0 640 840" preserveAspectRatio="xMidYMid slice"><use href="#scene"/></svg>${brand}<div class="tagline"><strong>每一封信，都有归处。</strong><p>ZYXMAIL &nbsp; / &nbsp; YOUR PRIVATE MAILBOX</p></div></div>
- <div class="sign"><form id="login">${brand}<h1>${admin?'管理后台':'欢迎回来'}</h1><p class="muted">${admin?'使用管理员邮箱登录 ZyxMail':'登录你的 ZyxMail 邮箱'}</p><div class="stack">
- <label>邮箱地址<span class="field">${icon('mail')}<input type="email" name="email" placeholder="name@example.com" autocomplete="username" required autofocus></span></label>
- <label>密码<span class="field">${icon('lock')}<input type="password" name="password" autocomplete="current-password" placeholder="输入密码" required>${ib('eye','eye','显示或隐藏密码')}</span></label></div>
- <button class="primary">${admin?'登录后台':'登 录'}${icon('chev')}</button><div class="switch"><a href="${admin?'/':'/admin'}">${admin?'返回邮箱登录':'管理员入口'}</a></div></form></div></section>`;
+const btn = (act, key, title, cls = '', arg = '') =>
+  `<button type="button" class="${cls}" data-act="${act}" data-arg="${esc(arg)}">${key ? icon(key) : ''}${esc(title)}</button>`;
+const ib = (act, key, title, arg = '', cls = '') =>
+  `<button type="button" class="square ${cls}" data-act="${act}" data-arg="${esc(arg)}" title="${esc(title)}" aria-label="${esc(title)}">${icon(key)}</button>`;
+const field = (title, name, value = '', type = 'text', attrs = '') =>
+  `<label class="field">${title}<input name="${name}" type="${type}" value="${esc(value)}" ${attrs}></label>`;
+const submit = (label = '保存', key = '') =>
+  `<button type="submit" class="primary">${key ? icon(key) : ''}${label}</button>`;
+const saveFooter = (label, key) => btn('close', '', '取消') + submit(label, key);
+function meter(user) {
+  const limit = user.quota_mb * 1024 * 1024;
+  return `<div class="meter"><progress aria-label="容量使用" value="${user.used}" max="${limit}"></progress>
+    <span>${size(user.used)} / ${size(limit)}</span></div>`;
 }
-async function boot(){
- clearInterval(timer);info=await api('me');me=info.user;
- document.title=admin?'管理后台 · ZyxMail':'我的邮箱 · ZyxMail';
- if(admin&&!me.admin){root.innerHTML=empty('仅限管理员','当前账户没有管理权限')+' ';$('.empty').insertAdjacentHTML('beforeend','<a href="/">进入邮箱</a>'+btn('logout','','切换账户'));return}
- root.innerHTML=`<section class="shell"><aside></aside><div class="overlay" data-act="menu"></div>${admin?'<section class="admin"></section>':
- `<section class="mail"><div class="column"><div class="listhead"><div class="row">${ib('menu','menu','打开菜单','','mobile')}<h2 class="grow clip" id="title"></h2>${ib('refresh','refresh','刷新')}</div>
- ${search('search','搜索发件人、主题、摘要')}<div class="tabs"></div></div><div class="feeds"></div><div class="pages"></div>${btn('compose','write','','primary mobile fab')}</div><article class="reader"></article></section>`}</section>`;
- if(admin){await dashboard();return}
- box='INBOX';current=null;unread=false;query='';offset=0;chosen.clear();
- $('#search').oninput=e=>{query=e.target.value;offset=0;chosen.clear();clearTimeout(timerSearch);timerSearch=setTimeout(()=>refresh().catch(error),230)};
- placeholder();await refresh();
- timer=setInterval(()=>{if(!document.hidden&&!dialog.open&&!chosen.size)refresh().catch(error)},30000);
+function search(label) {
+  return `<form role="search" class="search">
+    <label for="query" class="sr-only">${label}</label>${icon('search')}
+    <input id="query" type="search" autocomplete="off" placeholder="${label}">
+    ${ib('clear', 'x', '清除筛选', '', 'clear')}</form>`;
 }
-let timerSearch;
-function sidebar(){
- const mg=[['users','users','用户管理'],['jobs','send','投递队列'],['server','server','服务配置']];
- let html=brand+(admin?btn('new','plus','添加用户','primary'):btn('compose','write','写邮件','primary'))+'<div class="navs">';
- if(admin)html+=mg.map(([id,k,t])=>nav('page',k,t,id,page===id,id==='jobs'?stats.jobs.length:0)).join('');
- else{
-  html+=Object.keys(folders).map(id=>nav('open',folders[id][1],folders[id][0],id,box===id,id==='Starred'?list.star:((list.counts[id]||[])[id==='Drafts'?0:1]))).join('');
-  html+='<div class="between navtitle">我的文件夹'+ib('folder','plus','新建文件夹')+'</div>';
-  html+=me.folders.filter(id=>!Object.hasOwnProperty.call(folders,id)).map(id=>nav('open','folder',id,id,box===id,list.counts[id]?.[1])).join('');
- }
- html+='</div>';
- if(!admin)html+='<div class="usage"><small>邮箱容量</small>'+meter(me)+'</div>';
- if(me.admin)html+=`<a class="nav" href="${admin?'/':'/admin'}">${icon(admin?'mail':'board')}${admin?'返回邮箱':'管理后台'}</a>`;
- html+=`<button class="profile" data-act="profile">${avatar(me.name||me.email)}<span class="grow"><b class="clip">${esc(me.name||me.email.split('@')[0])}</b><small class="clip">${esc(me.email)}</small></span>${icon('chev')}</button>`;
- $('aside').innerHTML=html;
+function failure(text, retry) {
+  return `<div class="feedback" role="alert">${esc(text)} ${btn(retry, 'refresh', '重试')}</div>`;
 }
-async function refresh(){
- if(!me||admin)return;
- const n=++loading;
- const data=await api('list',{folder:box,star:box==='Starred',q:query,offset,unread});
- if(n!==loading||!me)return;
- list=data;me=list.user;
- if(!list.items.length&&offset){offset=Math.max(0,offset-50);return refresh()}
- sidebar();renderList()
-}
-function renderList(){
- $('#title').textContent=Object.hasOwnProperty.call(folders,box)?folders[box][0]:box;
- const bulk=chosen.size>0;
- $('.tabs').innerHTML=(bulk?`<small>已选 ${chosen.size}</small>${ib('seen','read','标记已读')}${ib('unread','mail','标记未读')}${ib('move','move','移动')}${ib('trash','trash',box==='Trash'?'永久删除':'删除','','red')}`:
- `<button class="${!unread?'active':''}" data-act="all">全部 ${!unread?list.total:''}</button><button class="${unread?'active':''}" data-act="filter">未读 ${unread?list.total:''}</button>${!Object.hasOwnProperty.call(folders,box)?ib('folder','write','编辑文件夹',box):''}`)+`<input title="全选当前页" aria-label="全选当前页" type="checkbox" id="all" ${list.items.length&&chosen.size===list.items.length?'checked':''}>`;
- $('.feeds').classList.toggle('bulk',bulk);
- $('.feeds').innerHTML=list.items.map(m=>{
-  const title=['Sent','Drafts'].includes(m.folder)?m.to||'未填写收件人':m.name||m.from||'未知发件人';
-  return `<div tabindex="0" role="button" data-act="read" data-arg="${m.uid}" class="letter ${!(m.flags&1)?'unread':''} ${m.uid===current?.meta.uid||chosen.has(m.uid)?'selected':''}">
-  ${avatar(title)}<label class="pick"><input type="checkbox" aria-label="选择邮件" data-id="${m.uid}" ${chosen.has(m.uid)?'checked':''}></label>
-  <div class="grow"><div class="row"><span class="clip grow sender">${esc(title)}</span><time>${short(m.at)}</time></div>
-  <div class="row"><div class="clip grow subject">${esc(m.subject||'（无主题）')}</div>${m.attachments?icon('clip'):''}</div>
-  <div class="row"><span class="clip grow preview">${esc(m.preview||'无正文')}</span>${starBtn(m)}</div></div></div>`
- }).join('')||empty(query?'没有匹配的邮件':unread?'没有未读邮件':'这里还没有邮件',query?'尝试其他关键词':'新邮件会显示在这里');
- $('.pages').hidden=list.total<=50;
- $('.pages').innerHTML=`<div class="between"><small>${offset+1}–${offset+list.items.length} / ${list.total}</small><div>${offset?ib('prev','back','上一页'):''}${offset+50<list.total?ib('next','chev','下一页'):''}</div></div>`
-}
-const starBtn=m=>ib(m.flags&2?'unstar':'star','star',m.flags&2?'取消星标':'添加星标',m.uid,m.flags&2?'star':'');
-function placeholder(){
- current=null;reading++;$('.mail').classList.remove('reading');
- $('.reader').innerHTML=empty('选择一封邮件','在左侧列表中选择邮件，即可在这里阅读');
-}
-async function read(uid){
- const n=++reading;
- const data=await api('read',{uid});if(n!==reading)return;
- chosen.clear();current=data;
- if(data.meta.folder==='Drafts'){compose('draft');placeholder();return refresh()}
- $('.mail').classList.add('reading');reader();await refresh();
-}
-function authSummary(a){
- if(!a)return '';
- const labels={pass:'通过',fail:'未通过',softfail:'软失败',neutral:'中性',temperror:'临时错误',permerror:'永久错误',none:'无结果'};
- const label=s=>esc(labels[s]||'未判定');
- const dkim=a.dkim.length?a.dkim.map(label).join(' / '):'未判定';
- return `<div class="auth-summary" title="收信时的域名认证结果，不代表邮件内容安全"><span>SPF · ${label(a.spf)}</span><span>DKIM · ${dkim}</span><span class="${a.dmarc==='fail'?'red':''}">DMARC · ${label(a.dmarc)}</span></div>`
-}
-function reader(){
- const {meta:m,body,files}=current;
- $('.reader').innerHTML=`<div class="tools">${ib('back','back','返回','','mobile back')}${ib('reply','reply','回复')}${ib('forward','forward','转发')}<span class="vline"></span>${ib('archive','archive','归档')}${ib('move','move','移动')}${ib('unread','mail','标记未读')}${ib('trash','trash',m.folder==='Trash'?'永久删除':'删除','','red')}<span class="grow"></span>${starBtn(m)}<a class="ib row" title="下载原文" href="/file/${m.uid}/raw">${icon('download')}</a></div>
- <div class="content"><h1>${esc(m.subject||'（无主题）')}</h1><div class="row senderinfo">${avatar(m.name||m.from)}<div class="grow"><b>${esc(m.name||m.from||'未知发件人')}</b> ${esc(m.name?m.from:'')}<div>收件人：${esc(m.to||'未显示')}</div>${m.cc?'抄送：'+esc(m.cc):''}</div><small>${stamp(m.at)}</small></div>
- ${authSummary(m.auth)}
- <div class="body">${esc(body||'（无正文）')}</div>
- <div class="files">${files.map(f=>`<a class="file" href="/file/${m.uid}/${f.index}">${icon('clip')}<span class="clip">${esc(f.name)}</span><small>${size(f.size)}</small>${icon('download')}</a>`).join('')}</div>
- <div class="row">${btn('reply','reply','回复')}${btn('forward','forward','转发')}</div></div>`
-}
-async function change(op,ids,folder){
- await api('change',{op,ids,folder});
- if(current&&ids.includes(current.meta.uid)){
-  if(op==='star'||op==='unstar'){current.meta.flags=op==='star'?current.meta.flags|2:current.meta.flags&~2;reader()}
-  else if(op!=='seen')placeholder()
- }
- chosen.clear();await refresh()
-}
-let onSubmit,files=[],draft,replyId,dirty=false;
-function modal(title,body,foot='',submit=null,kind=''){
- if($('#toast',dialog))document.body.append($('#toast'));
- dialog.className=kind;onSubmit=submit;dirty=false;
- dialog.innerHTML=`<form><div class="cardhead"><h3>${esc(title)}</h3>${ib('close','x','关闭')}</div><div class="formbody ${kind?'':'stack'}">${body}</div>${foot?'<div class="formfoot">'+foot+'</div>':''}</form>`;
- if(!dialog.open)dialog.showModal();
-}
-const submitBtn=(t='保存',k='check')=>'<span class="grow"></span>'+btn('close','','取消')+`<button class="primary">${icon(k)}${t}</button>`;
-function close(){
- if(dirty&&!confirm('放弃未保存的邮件内容？'))return;
- dirty=false;dialog.close()
-}
-dialog.oncancel=e=>{e.preventDefault();close()};
-dialog.oninput=()=>{if(dialog.classList.contains('compose'))dirty=true};
-function account(){
- modal(me.name||'个人设置',`<div class="row">${avatar(me.email)}<div class="grow"><b>${esc(me.email)}</b>${meter(me)}</div></div>
- ${nav('settings','server','客户端设置')}${nav('password','lock','修改密码')}${nav('logout','logout','退出登录')}`)
-}
-function ports(){
- return `<div><small>邮件服务器</small><h3>${esc(info.hostname)}</h3></div><div class="ports">${Object.keys(info.ports).map(k=>`<div class="between"><small>${k}</small><b>${info.ports[k]||'—'}</b></div>`).join('')}</div><div class="muted small">登录名为完整邮箱地址。带 S 后缀的协议使用隐式 TLS；${info.tls?'其余邮件端口可升级到 TLS。':'当前未配置 TLS，仅限本机。'}<br>单封邮件上限 ${info.max} MB（含附件编码）。</div>`
-}
-function showFiles(){
- $('#uploads').innerHTML=files.map((f,i)=>`<span class="file">${icon('clip')}<span class="clip">${esc(f.name)}</span><small>${size(f.size)}</small>${ib('removeFile','x','移除此附件',i)}</span>`).join('')
-}
-function compose(mode){
- const c=current||{},m=c.meta||{},isDraft=mode==='draft',reply=mode==='reply',fwd=mode==='forward';
- draft=isDraft?m.uid:null;replyId=reply?c.mid||'':'';
- files=isDraft?c.files.slice():[];
- const body=isDraft?c.body:(reply||fwd)?'\n\n'+(fwd?'---------- 转发邮件 ----------\n':'')+stamp(m.at)+' '+m.from+' 写道：\n'+c.body.split('\n').map(s=>'> '+s).join('\n'):'';
- const to=isDraft?m.to:reply?(c.reply||m.from):'';
- const subject=isDraft?m.subject:reply?'Re: '+m.subject:fwd?'Fwd: '+m.subject:'';
- modal(isDraft?'编辑草稿':reply?'回复邮件':fwd?'转发正文':'写邮件',`<div class="row">收件人<input name="to" placeholder="多个地址用逗号分隔" value="${esc(to)}" autofocus><button type="button" class="link" data-act="cc">抄送 / 密送</button></div>
- <div class="row extra" ${isDraft&&(m.cc||c.bcc)?'':'hidden'}>抄送<input name="cc" value="${isDraft?esc(m.cc):''}"></div>
- <div class="row extra" ${isDraft&&(m.cc||c.bcc)?'':'hidden'}>密送<input name="bcc" value="${isDraft?esc(c.bcc):''}"></div>
- <div class="row">主题<input name="subject" maxlength="500" placeholder="邮件主题" value="${esc(subject)}"></div>
- <textarea name="body" placeholder="写下你的邮件…">${esc(body)}</textarea><div class="files" id="uploads"></div><input type="file" id="upload" multiple hidden>`,
- `<button class="primary">${icon('send')}发送</button>${btn('attach','clip','附件')}<span class="grow"></span>${btn('save','draft','存草稿')}`,
- data=>send(data,false),'compose');
- showFiles()
-}
-const readFile=f=>new Promise((resolve,reject)=>{
- const reader=new FileReader();reader.onload=()=>resolve({name:f.name,data:reader.result.split(',')[1]});reader.onerror=()=>reject(Error('无法读取附件'));reader.readAsDataURL(f)
-});
-async function send(data,save){
- if(files.reduce((n,f)=>n+f.size,0)>info.max*1048576)throw Error('附件过大');
- data.draft=draft;data.reply=replyId;data.files=await Promise.all(files.filter(f=>f instanceof File).map(readFile));data.keep=files.filter(f=>!(f instanceof File)).map(f=>f.index);
- const r=await api(save?'draft':'send',data);
- dirty=false;dialog.close();toast(save?'草稿已保存':r.queued?'已提交，外部邮件排队投递中':'邮件已送达');files=[];await refresh();
+function empty(text, filtered = false) {
+  return `<div class="empty" role="status">${text}${filtered ? btn('clear', '', '清除筛选') : ''}</div>`;
 }
 
-// Version checks and installs run on the server, never in the browser.
-function updateCard(s){
- const busy=s.phase==='checking'||s.phase==='installing';
- const enabled=s.mode!=='off'&&s.phase!=='unavailable';
- const modes={off:'已关闭',check:'仅检查',manual:'确认后安装',auto:'自动安装'};
- const phases={idle:'等待首次检查',unavailable:'此构建未指定发布仓库或平台不受支持',checking:'正在检查稳定版…',current:'无需更新',available:'发现新版本',installing:'正在校验并安装，服务将重启…',check_failed:'检查失败，请稍后重试',install_failed:'更新失败，保留原版本，请检查安装权限和发布包'};
- const note=s.mode==='off'?'如需启用，请在服务配置中设置 update_mode 并重启。':phases[s.phase];
- const action=s.mode==='auto'?'检查并更新':'检查更新';
- return '<div class="row update-title"><strong>软件更新</strong><span class="muted">'+modes[s.mode]+'</span></div>'+
-  '<div>当前版本 v'+esc(s.current)+(s.latest?' · 最新稳定版 v'+esc(s.latest):'')+'</div>'+
-  '<div role="status">'+note+'</div>'+
-  (s.checked_at?'<small>上次检查：'+esc(new Date(s.checked_at*1000).toLocaleString())+'</small>':'')+
-  (enabled&&!busy?'<div class="row update-actions">'+btn('check-update','refresh',action)+
-   (s.mode==='manual'&&s.phase==='available'?btn('install-update','','安装并重启','primary'):'')+'</div>':'');
+let info, me, stats, list;
+let opened = null; // Selected message id, including while loading or retrying.
+let current = null; // Only populated once the message has been read.
+let box = 'INBOX', page = 'users', filter = '', query = '', offset = 0;
+const chosen = new Set();
+let viewRequest = 0, detailRequest = 0, searchTimer, pollTimer, toastTimer;
+const narrow = matchMedia('(max-width: 1050px)');
+const mobile = matchMedia('(max-width: 820px)');
+const confirmBox = $('#confirm');
+const toastBox = $('#toast');
+
+function toast(message, bad = false) {
+  (dialog.open ? dialog : document.body).append(toastBox);
+  toastBox.textContent = message;
+  toastBox.classList.toggle('error', bad);
+  toastBox.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { toastBox.hidden = true; }, 4000);
 }
-function showUpdate(box,s){
- if(!box?.isConnected)return;
- box.innerHTML=updateCard(s);
- box.dataset.version=s.latest||'';
- box.dataset.mode=s.mode;
- if(s.phase!=='checking'&&s.phase!=='installing')return;
- setTimeout(async()=>{
-  if(!box.isConnected)return;
-  try{showUpdate(box,await api('update-status'))}
-  catch{if(box.isConnected)box.textContent='连接中断，服务可能正在重启，请稍后刷新。'}
- },2000)
+
+function confirmAction(title, message, action, danger = true) {
+  if (confirmBox.open) return Promise.resolve(false);
+  $('#confirm-title').textContent = title;
+  $('#consequence').textContent = message;
+  const accept = $('[value="accept"]', confirmBox);
+  accept.textContent = action;
+  accept.className = danger ? 'danger' : 'primary';
+  confirmBox.returnValue = 'cancel';
+  confirmBox.showModal();
+  $('[value="cancel"]', confirmBox).focus();
+  return new Promise(resolve => {
+    confirmBox.onclose = () => resolve(confirmBox.returnValue === 'accept');
+  });
 }
-async function requestUpdate(action){
- const box=document.querySelector('#software-update');
- const install=action==='install-update';
- if((install||box.dataset.mode==='auto')&&!confirm((install?'安装 v'+box.dataset.version:'若发现新版本将自动安装')+' 并重启服务，连接可能中断。是否继续？'))return;
- const s=await api(action,install?{version:box.dataset.version}:{});
- showUpdate(box,s)
+
+async function api(act, params = {}) {
+  const reading = ['me', 'list', 'admin', 'read', 'update-status'].includes(act);
+  const uncertain = reading ? '读取失败，请稍后重试' : '操作结果未确认，请先刷新核实';
+  let r;
+  try {
+    r = await fetch('/api/'+act,{method:'POST',headers:{'Content-Type':'application/json','X-Zyx':'1'},body:JSON.stringify(params)});
+  } catch {
+    throw Error(uncertain);
+  }
+  if (r.status === 401) {
+    if (act === 'login') throw Error('邮箱或密码不正确，请重新输入');
+    login();
+    if (act !== 'me') toast('请重新登录', true);
+    throw Error('请重新登录');
+  }
+  if (r.status === 413) throw Error('邮件过大，请减少附件或缩短正文');
+  if (r.status === 429) throw Error('请求过于频繁，请稍后再试');
+  if (r.status >= 500) throw Error(uncertain);
+  const data = await r.json().catch(() => { throw Error(uncertain); });
+  if (!r.ok) throw Error(data.error || '操作失败，请检查输入');
+  return data;
 }
-async function dashboard(){
- stats=await api('admin');sidebar();
- const users=stats.users,total=users.reduce((s,u)=>s+u.used,0),messages=users.reduce((s,u)=>s+u.count,0);
- const heading={users:'用户管理',jobs:'投递队列',server:'服务配置'}[page];
- const tiles=[['users','邮箱账户',users.length],['mail','存储邮件',messages],['server','已用空间',size(total)],['send','待投递',stats.jobs.length]];
- let html=`<div class="between"><div class="row">${ib('menu','menu','打开菜单','','mobile')}<div><h1>${heading}</h1><p class="muted">${esc(info.hostname)} &nbsp;·&nbsp; ${esc(stats.route)}</p></div></div><div class="row">${ib('refresh','refresh','刷新')}${page==='users'?btn('new','plus','添加用户','primary mobile'):''}</div></div>
- <div class="stats">${tiles.map(([k,t,n],i)=>`<div class="stat"><div class="row muted"><span class="tile av${i}">${icon(k)}</span>${t}</div><strong>${n}</strong></div>`).join('')}</div>`;
- if(page==='users'){
-  html+=`<section class="card"><div class="cardhead"><h3>邮箱用户</h3>${search('find','搜索姓名或地址')}</div><div class="scroll"><table><thead><tr><th>用户</th><th>角色</th><th>状态</th><th>容量使用</th><th>邮件</th><th>操作</th></tr></thead><tbody>
-  ${users.map(u=>`<tr data-email="${esc(u.email)}"><td><div class="row">${avatar(u.name||u.email)}<div><b>${esc(u.name||u.email.split('@')[0])}</b><br><small>${esc(u.email)}</small></div></div></td><td>${u.admin?'管理员':'普通用户'}</td><td><span class="badge ${u.disabled?'off':''}">${u.disabled?'已停用':'正常'}</span></td><td>${meter(u)}</td><td>${u.count}</td><td>${btn('edit','','编辑','link',u.email)}</td></tr>`).join('')}
-  </tbody></table></div></section>`
- }else if(page==='jobs'){
-  html+='<section class="card">'+(stats.jobs.length?`<div class="scroll"><table><thead><tr><th>收件人 / 来源</th><th>重试</th><th>下次投递</th><th>操作</th></tr></thead><tbody>${stats.jobs.map(j=>`<tr><td>${esc(j.to)}<br><small>${esc(j.from)}</small></td><td>${j.tries}</td><td>${j.next?stamp(j.next):'已暂停'}<div class="error">${esc(j.error)}</div></td><td>${btn('retry','','重试','link',j.id)}　${btn('cancel','','取消','link',j.id)}</td></tr>`).join('')}</tbody></table></div>`:empty('队列为空','当前没有等待投递的外部邮件'))+'</section>'
- }else{
-  const auth={off:'未启用',monitor:'仅记录',enforce:'按 DMARC 策略处理'}[stats.inbound_auth];
-  html+=`<section class="card"><div class="stack">${ports()}
-   <div>托管域名：${info.domains.map(esc).join('、')}</div>
-   <div>入站 SPF / DKIM / DMARC：${auth||'未知'}</div>
-   <div>外发 DKIM 签名域名：${stats.dkim.map(esc).join('、')||'未配置'}</div>
-   <div>运行时间：${Math.floor(stats.uptime/3600)} 小时 ${Math.floor(stats.uptime/60)%60} 分钟</div>
-   <small>服务参数由服务器配置文件管理，修改后重启生效。签名域名仅表示密钥已加载，不代表 DNS 已生效。</small></div></section>
-   <section class="card"><div class="stack" id="software-update"></div></section>`
- }
- $('.admin').innerHTML=html;
- showUpdate(document.querySelector('#software-update'),stats.update);
- if($('#find'))$('#find').oninput=e=>$$('tbody tr').forEach(r=>r.hidden=!r.firstChild.textContent.toLowerCase().includes(e.target.value.trim().toLowerCase()))
+
+function login() {
+  me = info = stats = list = current = opened = null;
+  viewRequest++;
+  detailRequest++;
+  clearInterval(pollTimer);
+  clearTimeout(searchTimer);
+  if (confirmBox.open) confirmBox.close('cancel');
+  if (dialog.open) dialog.close();
+  const title = admin ? '管理员登录' : '邮箱登录';
+  document.title = title + ' · ZyxMail';
+  root.innerHTML = `<header class="public-head">${brand}</header>
+    <main class="entry"><form id="login" class="stack">
+      <h1>${title}</h1>
+      ${field('邮箱地址', 'email', '', 'email', 'autocomplete="username" required autofocus')}
+      <label class="field">密码<span class="password">
+        <input name="password" type="password" autocomplete="current-password" required>
+        ${ib('eye', 'eye', '显示密码')}</span></label>
+      <p role="alert" class="form-error" hidden></p>
+      ${submit('登录')}
+      <a href="${admin ? '/' : '/admin'}">${admin ? '返回邮箱登录' : '管理员入口'}${icon('chev')}</a>
+    </form></main>`;
+  $('#login input').focus();
 }
-function edit(email){
- const u=stats.users.find(v=>v.email===email)||{};
- modal(email?'编辑用户':'添加用户',
- input('邮箱地址','email',email,'email',email?'readonly':'required placeholder="name@'+esc(info.domains[0])+'"')+
- input('显示名称','name',u.name)+input(email?'重设密码（留空不修改）':'初始密码','password','','password',(email?'':'required ')+'minlength="10" autocomplete="new-password" placeholder="至少 10 个字符"')+
- input('邮箱配额（MB）','quota_mb',u.quota_mb||1024,'number','min="1" max="1000000" required')+
- input('邮箱别名','aliases',(u.aliases||[]).join(', '),'text','placeholder="多个地址以逗号分隔"')+
- `<div class="between"><label class="row"><input type="checkbox" name="admin" ${u.admin?'checked':''}>管理员</label><label class="row"><input type="checkbox" name="disabled" ${u.disabled?'checked':''}>停用账户</label></div>`,
- (u.disabled?btn('remove','','删除','danger',email):'')+submitBtn(),async data=>{
-  data.quota_mb=Number(data.quota_mb);data.disabled=!!data.disabled;data.admin=!!data.admin;
-  await api(email?'edit':'create',data);dialog.close();toast('用户信息已保存');await dashboard()
- })
+
+async function boot() {
+  try {
+    info = await api('me');
+  } catch {
+    if (!$('#login')) {
+      root.innerHTML = `<main class="entry">${failure('暂时无法连接服务', 'boot')}</main>`;
+    }
+    return;
+  }
+  me = info.user;
+  if (admin && !me.admin) {
+    root.innerHTML = `<main class="entry stack">${brand}<h1>仅限管理员访问</h1>
+      <div class="actions"><a href="/">进入邮箱</a>${btn('logout', '', '切换账户')}</div></main>`;
+    return;
+  }
+  box = 'INBOX';
+  page = 'users';
+  filter = query = '';
+  offset = 0;
+  chosen.clear();
+  root.innerHTML = `<div class="shell ${admin ? 'console' : 'mail'}">
+    <header class="top">
+      ${ib('menu', 'menu', '展开导航', '', 'menu')}${brand}
+      ${admin ? search('搜索用户名称或邮箱') : ''}
+      ${admin ? btn('profile', 'user', '账户设置', 'account') : btn('compose', 'write', '写邮件', 'quick')}
+    </header>
+    <aside id="rail" aria-label="主导航">
+      <div class="rail-head">${brand}${ib('menu', 'x', '收起导航', '', 'menu')}</div>
+      ${admin ? '' : btn('compose', 'write', '写邮件', 'compose-link')}
+      <nav aria-label="${admin ? '管理功能' : '邮件文件夹'}"></nav>
+      <div class="rail-foot">
+        ${admin ? '' : '<div class="usage"></div>'}
+        ${me.admin ? `<a class="nav" href="${admin ? '/' : '/admin'}">${icon(admin ? 'mail' : 'board')}${admin ? '返回邮箱' : '管理后台'}</a>` : ''}
+        ${admin ? '' : `<button type="button" data-act="profile" class="nav account">${icon('user')}<span class="clip">${esc(me.name || me.email)}</span>${icon('chev')}</button>`}
+      </div>
+    </aside>
+    <div class="scrim" data-act="menu" hidden></div>
+    <main class="workspace" id="workspace">
+      <div class="list-view"><div class="heading"><h1 tabindex="-1"></h1><div class="actions">
+        ${admin ? btn('new', 'plus', '添加用户', 'primary') : ib('edit-folder', 'write', '编辑文件夹')}
+        ${ib('refresh', 'refresh', '刷新')}</div></div>
+      ${admin ? '<dl class="metrics" hidden></dl>' : search('搜索发件人、收件人、主题或摘要')}
+      <div class="tools"></div>
+      <div class="notice" role="status"></div>
+      <div class="split">
+        <section class="results" aria-label="${admin ? '管理列表' : '邮件列表'}">
+          <div class="rows"></div><div class="pages"></div>
+        </section>
+        ${admin ? '<article class="detail" tabindex="-1" aria-label="管理详情" hidden></article>' : ''}
+      </div>
+    </div>${admin ? '' : '<article class="message-view" aria-label="阅读邮件" tabindex="-1" hidden></article>'}
+    </main></div>`;
+  $('.top .menu').setAttribute('aria-controls', 'rail');
+  $('.top .menu').setAttribute('aria-expanded', 'false');
+  $('#query').oninput = () => searchChanged();
+  navigate(admin ? page : box, false);
+  if (!admin && messageId()) openMessage(messageId());
+  if (!admin) pollTimer = setInterval(() => {
+    if (me && !document.hidden && !dialog.open && !chosen.size && !opened && !searchTimer && !$('.notice').textContent) refresh(true);
+  }, 30000);
 }
-function error(e){if(me||$('#login'))toast(e.message||'操作失败',true)}
-async function busy(button,action){
- if(button?.disabled)return;
- if(button)button.disabled=true;
- try{await action()}catch(e){error(e)}finally{if(button)button.disabled=false}
+
+function menu(show, restore = true) {
+  const rail = $('#rail');
+  if (!rail) return;
+  $('.shell').classList.toggle('expanded', show);
+  $('.scrim').hidden = !show;
+  $('.top .menu').setAttribute('aria-expanded', String(show));
+  $('.top').inert = $('#workspace').inert = show;
+  if (show) $('.menu', rail).focus();
+  else if (restore && mobile.matches) $('.top .menu').focus();
 }
-document.addEventListener('submit',e=>{
- e.preventDefault();const form=e.target;
- const data=Object.fromEntries(new FormData(form));
- busy(e.submitter||$('button.primary',form),async()=>{
-  if(form.id==='login'){await api('login',data);await boot()}
-  else if(onSubmit)await onSubmit(data)
- })
+mobile.onchange = () => menu(false, false);
+
+function sidebar() {
+  const navList = $('nav');
+  function nav(id, title, key, count) {
+    const active = (admin ? page : box) === id;
+    return `<button type="button" class="nav" data-act="navigate" data-arg="${esc(id)}" ${active ? 'aria-current="page"' : ''}>
+      ${icon(key)}<span>${esc(title)}</span>${count ? `<b>${count}</b>` : ''}</button>`;
+  }
+  if (admin) {
+    redraw(navList, '<h2>邮箱管理</h2>' + nav('users', ...pages.users) + nav('jobs', ...pages.jobs, stats?.jobs.length)
+      + '<h2>系统</h2>' + nav('server', ...pages.server));
+    return;
+  }
+  const custom = me.folders.filter(id => !Object.hasOwn(folders, id));
+  redraw(navList, Object.entries(folders).map(([id, item]) => {
+    const count = id === 'Starred' ? list?.star : list?.counts[id]?.[id === 'Drafts' ? 0 : 1];
+    return nav(id, ...item, count);
+  }).join('') + `<div class="group"><h2>我的文件夹</h2>${ib('folder', 'plus', '新建文件夹')}</div>`
+    + custom.map(id => nav(id, id, 'folder', list?.counts[id]?.[1])).join(''));
+  $('.usage').innerHTML = '<span>邮箱容量</span>' + meter(me);
+}
+
+function navigate(id, focus = true) {
+  if (!admin && opened) {
+    history.replaceState(null, '', location.pathname);
+    showList(false);
+  }
+  menu(false, false);
+  detailRequest++;
+  if (admin) page = id;
+  else box = id;
+  const title = admin ? pages[id][0] : folderName(id);
+  document.title = title + ' · ZyxMail';
+  $('.heading h1').textContent = title;
+  if (focus) {
+    window.scrollTo(0, 0);
+    $('.heading h1').focus({ preventScroll: true });
+  }
+  if (admin) {
+    $('[data-act="new"]').hidden = page !== 'users';
+    $('.search').hidden = page === 'server';
+    const label = page === 'users' ? '搜索用户名称或邮箱' : '搜索发件人或收件人';
+    $('#query').placeholder = $('.search label').textContent = label;
+  } else {
+    $('[data-act="edit-folder"]').hidden = Object.hasOwn(folders, id);
+  }
+  sidebar();
+  clearFilter();
+  if (admin && !stats) refresh();
+}
+
+// Keep focus on the same control across list updates, including background refreshes.
+function redraw(container, html) {
+  const focus = document.activeElement;
+  const id = container.contains(focus) ? focus.dataset : null;
+  container.innerHTML = html;
+  if (!id) return;
+  const next = $$('button, a, input', container).find(el =>
+    ['act', 'arg', 'pick', 'mail', 'tab'].every(key => id[key] === el.dataset[key]));
+  next?.focus({ preventScroll: true });
+}
+
+function clearFilter() {
+  $('#query').value = '';
+  filter = '';
+  searchChanged(true);
+}
+
+function searchChanged(immediate = false) {
+  if (!admin && !opened) detailRequest++;
+  query = $('#query').value.trim();
+  $('.clear').hidden = !query && !filter;
+  offset = 0;
+  chosen.clear();
+  if (admin) {
+    closeDetail(false);
+    if (stats) renderAdmin();
+    return;
+  }
+  clearTimeout(searchTimer);
+  viewRequest++;
+  list = null;
+  $('.pages').replaceChildren();
+  $('.rows').replaceChildren();
+  $('.notice').textContent = '正在加载邮件…';
+  renderTools();
+  if (immediate) refresh();
+  else searchTimer = setTimeout(() => refresh(), 250);
+}
+
+async function refresh(quiet = false) {
+  clearTimeout(searchTimer);
+  searchTimer = null;
+  const ticket = ++viewRequest;
+  const notice = $('.notice');
+  if (!notice || !me) return;
+  if (!quiet) notice.textContent = '正在加载…';
+  try {
+    if (admin) {
+      const data = await api('admin');
+      if (ticket !== viewRequest) return;
+      stats = data;
+      renderAdmin();
+    } else {
+      const data = await api('list', { folder: box, star: box === 'Starred', q: query, offset, unread: filter === 'unread' });
+      if (ticket !== viewRequest) return;
+      if (offset && !data.items.length) {
+        offset = Math.max(0, Math.ceil(data.total / PAGE_SIZE) - 1) * PAGE_SIZE;
+        return refresh();
+      }
+      list = data;
+      me = list.user;
+      for (const id of chosen) if (!list.items.some(m => m.uid === id)) chosen.delete(id);
+      renderMail();
+    }
+    notice.replaceChildren();
+    sidebar();
+  } catch (e) {
+    if (ticket === viewRequest) notice.innerHTML = failure(e.message, 'refresh');
+  }
+}
+
+function tabs(items) {
+  return `<div class="tabs" role="group" aria-label="状态筛选">${items.map(([id, title]) =>
+    `<button type="button" data-act="filter" data-arg="${id}" aria-pressed="${filter === id}">${esc(title)}</button>`
+  ).join('')}</div>`;
+}
+function pagination(total, count) {
+  const pages = $('.pages');
+  pages.hidden = total <= PAGE_SIZE;
+  redraw(pages, pages.hidden ? '' : `<span>${offset + 1}–${offset + count} / ${total}</span>
+    ${offset ? ib('prev', 'back', '上一页') : ''}${offset + count < total ? ib('next', 'chev', '下一页') : ''}`);
+}
+function renderTools() {
+  const tools = $('.tools');
+  const count = chosen.size;
+  const all = `<label class="pick" title="全选当前页">
+    <input type="checkbox" id="all" aria-label="全选当前页" ${list?.items.length ? '' : 'disabled'}></label>`;
+  const bulk = `<b>已选 ${count}</b>${ib('seen', 'read', '标记已读')}${ib('unread', 'mail', '标记未读')}
+    ${ib('move', 'move', '移动到文件夹')}${ib('trash', 'trash', box === 'Trash' ? '永久删除' : '移到已删除', '', 'error')}`;
+  const summary = list ? `<span class="total">${list.total} 封</span>` : '';
+  redraw(tools, all + (count ? bulk : tabs([['', '全部'], ['unread', '未读']]) + summary));
+  $('#all').checked = !!count && count === list?.items.length;
+  $('#all').indeterminate = !!count && !$('#all').checked;
+}
+
+function starButton(m) {
+  const on = !!(m.flags & 2);
+  return ib(on ? 'unstar' : 'star', 'star', on ? '取消星标' : '添加星标', m.uid, on ? 'star on' : 'star');
+}
+function letter(m) {
+  const recipient = ['Sent', 'Drafts'].includes(m.folder);
+  const title = recipient ? m.to || '未填写收件人' : m.name || m.from || '未知发件人';
+  const unread = !(m.flags & 1);
+  const draft = m.folder === 'Drafts';
+  const id = Number(m.uid);
+  const tag = draft ? 'button' : 'a';
+  const link = draft ? 'type="button" data-act="draft"' : `href="#/read/${id}"`;
+  return `<li class="letter ${unread ? 'unread' : ''} ${chosen.has(id) ? 'selected' : ''}">
+    <label class="pick"><input type="checkbox" data-pick="${id}" aria-label="选择邮件" ${chosen.has(id) ? 'checked' : ''}></label>
+    ${starButton(m)}
+    <${tag} ${link} class="summary" data-mail="${id}">
+      <span class="sender clip"><span class="sr-only">${unread ? '未读' : '已读'}</span>${esc(title)}</span>
+      <span class="excerpt"><span class="subject clip">${esc(m.subject || '（无主题）')}</span>
+        <span class="preview clip">${esc(m.preview)}</span></span>
+      ${m.attachments ? `<span class="attachment" title="有附件">${icon('clip')}<span class="sr-only">有附件</span></span>` : ''}
+      <time title="${stamp(m.at)}">${short(m.at)}</time>
+    </${tag}>
+  </li>`;
+}
+function renderMail() {
+  renderTools();
+  const filtered = !!(query || filter);
+  const html = list.items.length ? `<ul class="letters">${list.items.map(letter).join('')}</ul>`
+    : empty(query ? '没有匹配的邮件' : filter ? '没有未读邮件' : '暂无邮件', filtered);
+  redraw($('.rows'), html);
+  pagination(list.total, list.items.length);
+}
+
+// Mail has its own history entry. The hidden list owns the search, pagination and selection.
+const messageId = () => Number(location.hash.match(/^#\/read\/(\d+)$/)?.[1]) || null;
+let listScroll = 0;
+
+function enterMessage(id) {
+  history.pushState({ fromList: true }, '', '#/read/' + id);
+  openMessage(id);
+}
+function backToList() {
+  if (history.state?.fromList) history.back();
+  else {
+    history.replaceState(null, '', location.pathname);
+    showList();
+  }
+}
+window.addEventListener('popstate', () => {
+  if (admin || !me) return;
+  const id = messageId();
+  if (id) openMessage(id);
+  else if (opened) showList();
 });
-document.addEventListener('change',e=>{
- const t=e.target;
- if(t.id==='upload'){files.push(...t.files);t.value='';dirty=true;showFiles();return}
- if(t.id==='all'){chosen=new Set(t.checked?list.items.map(m=>m.uid):[]);renderList()}
- if(t.dataset.id){const id=+t.dataset.id;if(t.checked)chosen.add(id);else chosen.delete(id);renderList()}
-});
-document.addEventListener('keydown',e=>{
- if(e.key==='Enter'&&e.target.classList.contains('letter'))e.target.click();
- if(e.key==='Escape'&&!dialog.open)$('.shell')?.classList.remove('open')
-});
-async function openFolder(id){
- $('.shell').classList.remove('open');box=id;offset=0;query='';unread=false;chosen.clear();$('#search').value='';placeholder();$('.feeds').scrollTop=0;await refresh()
+function showList(restore = true) {
+  const previous = opened;
+  detailRequest++;
+  opened = current = null;
+  $('.message-view').hidden = true;
+  $('.message-view').replaceChildren();
+  $('.list-view').hidden = false;
+  document.title = folderName(box) + ' · ZyxMail';
+  if (!restore) return;
+  const focus = $(`[data-mail="${previous}"]`) || $('.heading h1');
+  focus.focus({ preventScroll: true });
+  window.scrollTo(0, listScroll);
+  if (focus.matches('h1') && listScroll > 0) {
+    const visible = $$('.summary').find(row => row.getBoundingClientRect().top >= 0);
+    visible?.focus({ preventScroll: true });
+  }
 }
-document.addEventListener('click',e=>{
- if(e.target.closest('.pick'))return;
- const b=e.target.closest('[data-act]');if(!b)return;
- const act=b.dataset.act,arg=b.dataset.arg||'';
- const ids=chosen.size?Array.from(chosen):current?[current.meta.uid]:[];
- busy(b,async()=>{
- switch(act){
- case 'eye':{let i=$('#login input[name=password]');i.type=i.type==='password'?'text':'password';break}
- case 'logout':await api('logout');location.reload();break;
- case 'menu':$('.shell').classList.toggle('open');break;
- case 'profile':account();break;
- case 'settings':modal('客户端设置',ports());break;
- case 'password':modal('修改密码',input('原密码','current','','password','required autocomplete="current-password"')+input('新密码','password','','password','minlength="10" required autocomplete="new-password"'),submitBtn(),async p=>{await api('password',p);dialog.close();login();toast('已更新，请重新登录')});break;
- case 'open':await openFolder(arg);break;
- case 'check-update':case 'install-update':await requestUpdate(act);break;
- case 'refresh':await (admin?dashboard():refresh());toast('已刷新');break;
- case 'read':await read(+arg);break;
- case 'back':placeholder();renderList();break;
- case 'filter':case 'all':unread=act==='filter';offset=0;await refresh();break;
- case 'prev':case 'next':offset+=act==='next'?50:-50;chosen.clear();$('.feeds').scrollTop=0;await refresh();break;
- case 'star':case 'unstar':await change(act,[+arg]);break;
- case 'seen':case 'unread':await change(act,ids);break;
- case 'archive':await change('move',ids,'Archive');break;
- case 'trash':
-  if(box==='Trash'||(!chosen.size&&current?.meta.folder==='Trash')){
-   if(confirm('永久删除所选邮件？此操作不可撤销。'))await change('delete',ids)
-  }else await change('move',ids,'Trash');break;
- case 'move':modal('移动邮件',`<label>目标文件夹<span class="field"><select name="folder">${me.folders.filter(f=>f!==box).map(f=>`<option value="${esc(f)}">${esc(Object.hasOwnProperty.call(folders,f)?folders[f][0]:f)}</option>`).join('')}</select></span></label>`,submitBtn('移动'),async p=>{await change('move',ids,p.folder);dialog.close()});break;
- case 'folder':modal(arg?'编辑文件夹':'新建文件夹',input('文件夹名称','new',arg,'text','required maxlength="60"'),(arg?btn('dropFolder','','删除','danger',arg):'')+submitBtn(),async p=>{await api('folder',{old:arg,new:p.new});dialog.close();await openFolder(p.new)});break;
- case 'dropFolder':if(confirm('删除此空文件夹？')){await api('folder',{old:arg});dialog.close();await openFolder('INBOX')}break;
- case 'compose':case 'reply':case 'forward':$('.shell').classList.remove('open');compose(act);break;
- case 'attach':$('#upload').click();break;
- case 'removeFile':files.splice(+arg,1);dirty=true;showFiles();break;
- case 'cc':$$('.extra').forEach(el=>el.hidden=!el.hidden);break;
- case 'save':await send(Object.fromEntries(new FormData($('form',dialog))),true);break;
- case 'close':close();break;
- case 'new':case 'edit':edit(arg);break;
- case 'page':page=arg;$('.shell').classList.remove('open');await dashboard();break;
- case 'remove':if(confirm('永久删除 '+arg+' 和该用户的全部邮件？')){await api('remove',{email:arg});dialog.close();await dashboard()}break;
- case 'retry':case 'cancel':if(act==='retry'||confirm('取消本次投递？')){await api(act,{id:arg});await dashboard()}break;
- }
- })
+async function openMessage(id) {
+  const ticket = ++detailRequest;
+  const view = $('.message-view');
+  if (!opened) listScroll = window.scrollY;
+  opened = id;
+  current = null;
+  $('.list-view').hidden = true;
+  view.hidden = false;
+  view.innerHTML = btn('back', 'back', '返回列表') + '<p role="status">正在打开邮件…</p>';
+  document.title = '阅读邮件 · ZyxMail';
+  window.scrollTo(0, 0);
+  $('[data-act="back"]', view).focus({ preventScroll: true });
+  try {
+    const data = await api('read', { uid: id });
+    if (ticket !== detailRequest) return;
+    current = data;
+    // A link opened in another tab has no previous list to return to.
+    if (!history.state?.fromList && data.meta.folder !== box) {
+      box = data.meta.folder;
+      $('.heading h1').textContent = folderName(box);
+      $('[data-act="edit-folder"]').hidden = Object.hasOwn(folders, box);
+    }
+    const focusBack = view.contains(document.activeElement);
+    renderMessage();
+    if (focusBack) $('[data-act="back"]', view).focus({ preventScroll: true });
+    refresh(true);
+  } catch (e) {
+    if (ticket === detailRequest) {
+      view.innerHTML = btn('back', 'back', '返回列表') + failure(e.message, 'retry-read');
+      $('[data-act="retry-read"]', view).focus();
+    }
+  }
+}
+async function openDraft(id) {
+  const ticket = ++detailRequest;
+  $('.notice').textContent = '正在打开草稿…';
+  try {
+    const data = await api('read', { uid: id });
+    if (ticket !== detailRequest || dialog.open || !list?.items.some(m => m.uid === id)) return;
+    compose('draft', data);
+    refresh(true);
+  } finally {
+    if (ticket === detailRequest) $('.notice').replaceChildren();
+  }
+}
+
+function authSummary(auth) {
+  if (!auth) return '';
+  const labels = {
+    pass: '通过', fail: '未通过', softfail: '软失败', neutral: '中性',
+    temperror: '临时错误', permerror: '永久错误', none: '无结果'
+  };
+  const label = value => labels[value] || '未判定';
+  const dkim = auth.dkim.map(label).join(' / ') || '未判定';
+  return `<div class="auth-summary" title="域名认证结果不代表邮件内容安全">
+    <span>SPF · ${label(auth.spf)}</span><span>DKIM · ${dkim}</span>
+    <span class="${auth.dmarc === 'fail' ? 'error' : ''}">DMARC · ${label(auth.dmarc)}</span></div>`;
+}
+
+function renderMessage() {
+  const { meta: m, body, files } = current;
+  const id = Number(m.uid);
+  const filesHtml = files.map(f => `<a class="file" download href="/file/${id}/${Number(f.index)}">
+    ${icon('clip')}<span>${esc(f.name)}</span><small>${size(f.size)}</small>${icon('download')}</a>`).join('');
+  const details = `<details class="envelope"><summary>邮件详情</summary>
+    <dl class="properties">
+      <dt>发件人</dt><dd>${esc(m.from)}</dd>
+      <dt>收件人</dt><dd>${esc(m.to || '未显示')}</dd>
+      ${m.cc ? `<dt>抄送</dt><dd>${esc(m.cc)}</dd>` : ''}
+      <dt>文件夹</dt><dd>${esc(folderName(m.folder))}</dd>
+    </dl>${authSummary(m.auth)}</details>`;
+  const toolbar = `<div class="reader-tools">
+    ${btn('back', 'back', '返回列表')}
+    <div class="actions">
+      ${btn('reply', 'reply', '回复')}${btn('forward', 'forward', '转发')}
+      ${m.folder === 'Archive' ? '' : ib('archive', 'archive', '归档')}
+      ${ib('move', 'move', '移动到文件夹')}${ib('unread', 'mail', '标记未读')}
+      <a class="square" aria-label="下载原文" title="下载原文" download href="/file/${id}/raw">${icon('download')}</a>
+      ${ib('trash', 'trash', m.folder === 'Trash' ? '永久删除' : '移到已删除', '', 'error')}
+    </div></div>`;
+  const view = $('.message-view');
+  view.innerHTML = `${toolbar}
+    <div class="subject-line"><h1>${esc(m.subject || '（无主题）')}</h1>${starButton(m)}</div>
+    <div class="sender-info"><strong>${esc(m.name || m.from || '未知发件人')}</strong><time>${stamp(m.at)}</time></div>
+    ${details}
+    <div class="message-body">${esc(body || '（无正文）')}</div>
+    ${files.length ? `<section class="files"><h2>附件（${files.length}）</h2>${filesHtml}</section>` : ''}
+    <div class="actions">${btn('reply', 'reply', '回复', 'primary')}${btn('forward', 'forward', '转发')}</div>`;
+}
+
+async function change(op, ids, folder) {
+  const active = current && ids.includes(current.meta.uid) ? current : null;
+  await api('change', { op, ids, folder });
+  if (active && active === current) {
+    if (op === 'star' || op === 'unstar') {
+      const m = active.meta;
+      m.flags = op === 'star' ? m.flags | 2 : m.flags & ~2;
+      $('.message-view .star').outerHTML = starButton(m);
+      $('.message-view .star').focus({ preventScroll: true });
+    } else if (op !== 'seen') backToList();
+  }
+  if (!['star', 'unstar'].includes(op)) chosen.clear();
+  await refresh(true);
+}
+
+let onSubmit, dirty = false;
+function modal(title, body, foot = '', action = null, kind = '') {
+  dirty = false;
+  onSubmit = action;
+  document.body.append(toastBox);
+  dialog.className = kind;
+  dialog.innerHTML = `<form>
+    <div class="dialog-title"><h2 id="dialog-title">${esc(title)}</h2>${ib('close', 'x', '关闭')}</div>
+    <div class="form-body stack">${body}</div>
+    <p class="form-error" role="alert" hidden></p>
+    ${foot ? `<div class="actions end footer">${foot}</div>` : ''}
+  </form>`;
+  if (!dialog.open) dialog.showModal();
+  ($('[autofocus],input:not([readonly]),select', dialog) || $('[data-act="close"]', dialog)).focus();
+}
+async function closeDialog() {
+  if (dialog.querySelector('[aria-busy="true"]')) return;
+  if (dirty && !await confirmAction('放弃编辑', '邮件有未保存的更改，关闭后将丢失这些更改。', '放弃更改')) return;
+  dialog.close();
+}
+dialog.oncancel = e => { e.preventDefault(); closeDialog(); };
+dialog.onclose = () => {
+  if (dialog.open) return;
+  dirty = false;
+  onSubmit = null;
+  document.body.append(toastBox);
+  dialog.replaceChildren();
+};
+dialog.oninput = () => { if (dialog.classList.contains('compose')) dirty = true; };
+
+function profile() {
+  modal('账户设置', `<div class="stack compact"><strong>${esc(me.name || me.email)}</strong>
+    ${me.name ? `<span>${esc(me.email)}</span>` : ''}${meter(me)}</div>
+    <div class="stack compact">${btn('settings', 'server', '客户端设置')}${btn('password', 'lock', '修改密码')}
+    ${btn('logout', 'logout', '退出登录', 'error')}</div>`);
+}
+function ports() {
+  return `<dl class="properties"><dt>邮件服务器</dt><dd>${esc(info.hostname)}</dd>
+    ${Object.entries(info.ports).map(([key, value]) => `<dt>${esc(key)}</dt><dd>${esc(value || '—')}</dd>`).join('')}
+    <dt>邮件上限</dt><dd>${info.max} MB（含附件编码）</dd></dl>
+    <p class="muted">登录名为完整邮箱地址。带 S 后缀的协议使用隐式 TLS；${info.tls ? '其余邮件端口可升级到 TLS。' : '当前未配置 TLS，仅限本机。'}</p>`;
+}
+function changePassword() {
+  modal('修改密码', field('原密码', 'current', '', 'password', 'required autocomplete="current-password"')
+    + field('新密码（至少 10 位）', 'password', '', 'password', 'required minlength="10" autocomplete="new-password"'),
+  saveFooter(), async data => {
+    await api('password', data);
+    login();
+    toast('密码已更新，请重新登录');
+  });
+}
+
+function editFolder(id) {
+  modal(id ? '编辑文件夹' : '新建文件夹', field('文件夹名称', 'new', id, 'text', 'required maxlength="60"'),
+    (id ? btn('drop-folder', '', '删除文件夹', 'error first', id) : '') + saveFooter(), async data => {
+      await api('folder', { old: id, new: data.new });
+      dialog.close();
+      navigate(data.new);
+    });
+}
+function moveMail(ids) {
+  const from = current ? current.meta.folder : box;
+  const options = me.folders.filter(f => f !== from).map(f => `<option value="${esc(f)}">${esc(folderName(f))}</option>`);
+  modal('移动邮件', `<label class="field">目标文件夹<select name="folder" required>${options.join('')}</select></label>`,
+    saveFooter('移动'), async data => {
+      await change('move', ids, data.folder);
+      dialog.close();
+    });
+}
+
+function readFile(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve({ name: file.name, data: reader.result.split(',')[1] });
+    reader.onerror = () => reject(Error('无法读取附件'));
+    reader.readAsDataURL(file);
+  });
+}
+
+function compose(mode, source = current) {
+  const m = source?.meta, draft = mode === 'draft', reply = mode === 'reply', forward = mode === 'forward';
+  const files = draft ? [...source.files] : [];
+  const cc = draft && (m.cc || source.bcc);
+  const to = draft ? m.to : reply ? source.reply || m.from : '';
+  const subject = draft ? m.subject : reply ? 'Re: ' + m.subject : forward ? 'Fwd: ' + m.subject : '';
+  const body = draft ? source.body : reply || forward ?
+    '\n\n' + (forward ? '---------- 转发邮件 ----------\n' : '') + stamp(m.at) + ' ' + m.from + '：\n'
+    + source.body.split('\n').map(line => '> ' + line).join('\n') : '';
+
+  async function send(data, save) {
+    if (!save && ![data.to, data.cc, data.bcc].some(address => address.trim())) {
+      throw Error('请至少填写一个收件人、抄送或密送地址');
+    }
+    if (files.reduce((sum, f) => sum + f.size, 0) > info.max * 1024 * 1024) throw Error('附件过大，请移除部分附件');
+    data.draft = draft ? m.uid : null;
+    data.reply = reply ? source.mid || '' : '';
+    data.files = await Promise.all(files.filter(f => f instanceof File).map(readFile));
+    data.keep = files.filter(f => !(f instanceof File)).map(f => f.index);
+    const result = await api(save ? 'draft' : 'send', data);
+    dialog.close();
+    toast(save ? '草稿已保存' : result.queued ? '已提交，外部邮件排队投递中' : '邮件已送达');
+    await refresh(true);
+  }
+  modal(draft ? '编辑草稿' : reply ? '回复邮件' : forward ? '转发正文' : '写邮件',
+    `<div class="to-field">${field('收件人', 'to', to, 'text', 'autocomplete="off"')}
+      <button type="button" data-act="cc" aria-controls="copies" aria-expanded="${!!cc}">抄送 / 密送</button></div>
+    <div id="copies" class="stack" ${cc ? '' : 'hidden'}>
+      ${field('抄送', 'cc', draft ? m.cc : '')}${field('密送', 'bcc', draft ? source.bcc : '')}</div>
+    ${field('主题', 'subject', subject, 'text', 'maxlength="500"')}
+    <label class="field">正文<textarea name="body" rows="9">${esc(body)}</textarea></label>
+    <div class="files" id="uploads" hidden></div><input type="file" id="upload" multiple hidden>`,
+    `${btn('attach', 'clip', '添加附件', 'first')}<button type="submit" value="draft">存草稿</button>${submit('发送', 'send')}`,
+    (data, trigger) => send(data, trigger?.value === 'draft'), 'compose');
+  const form = $('form', dialog);
+
+  $('[value="draft"]', form).formNoValidate = true;
+  if (reply || draft) {
+    form.elements.body.focus();
+    form.elements.body.setSelectionRange(0, 0);
+  }
+  const uploads = $('#uploads');
+  function showFiles() {
+    uploads.hidden = !files.length;
+    uploads.innerHTML = files.map((f, i) => `<div class="file">${icon('clip')}<span>${esc(f.name)}</span>
+      <small>${size(f.size)}</small>${ib('remove-file', 'x', '移除此附件', i)}</div>`).join('');
+  }
+  $('#upload').onchange = e => {
+    files.push(...e.target.files);
+    e.target.value = '';
+    dirty = true;
+    showFiles();
+  };
+  uploads.onclick = e => {
+    const button = e.target.closest('[data-act="remove-file"]');
+    if (!button) return;
+    files.splice(+button.dataset.arg, 1);
+    dirty = true;
+    showFiles();
+    $('[data-act="attach"]').focus();
+  };
+  showFiles();
+}
+
+function updateCard(status) {
+  const modes = { off: '已关闭', check: '仅检查', manual: '确认后安装', auto: '自动安装' };
+  const phases = {
+    idle: '等待首次检查', unavailable: '此构建或平台不支持更新', checking: '正在检查稳定版…',
+    current: '无需更新', available: '发现新版本', installing: '正在校验并安装，服务将重启…',
+    check_failed: '检查失败，请稍后重试', install_failed: '更新失败，保留原版本，请检查安装权限和发布包'
+  };
+  const busy = ['checking', 'installing'].includes(status.phase);
+  const enabled = status.mode !== 'off' && status.phase !== 'unavailable';
+  const action = status.mode === 'auto' ? '检查并更新' : '检查更新';
+  const note = status.mode === 'off' ? '可在服务配置中启用，重启后生效。' : phases[status.phase];
+  return `<h2>软件更新</h2>
+    <dl class="properties"><dt>更新模式</dt><dd>${modes[status.mode] || '未知'}</dd>
+    <dt>当前版本</dt><dd>${esc(status.current)}</dd>
+    ${status.latest ? `<dt>最新稳定版</dt><dd>${esc(status.latest)}</dd>` : ''}
+    ${status.checked_at ? `<dt>上次检查</dt><dd>${stamp(status.checked_at)}</dd>` : ''}</dl>
+    <p role="status">${esc(note)}</p>
+    ${enabled && !busy ? `<div class="actions">${btn('check-update', 'refresh', action)}
+    ${status.mode === 'manual' && status.phase === 'available' ? btn('install-update', '', '安装并重启', 'primary') : ''}</div>` : ''}`;
+}
+function showUpdate(panel, status) {
+  if (!panel?.isConnected) return;
+  stats.update = status;
+  panel.innerHTML = updateCard(status);
+  if (!['checking', 'installing'].includes(status.phase)) return;
+  setTimeout(async () => {
+    if (!panel.isConnected) return;
+    try { showUpdate(panel, await api('update-status')); }
+    catch {
+      if (panel.isConnected) panel.innerHTML = failure('连接中断，服务可能正在重启', 'refresh');
+    }
+  }, 2000);
+}
+async function requestUpdate(action) {
+  const panel = $('#software-update');
+  const status = stats.update;
+  const install = action === 'install-update';
+  if (install || status.mode === 'auto') {
+    const note = install ? '安装新版本后将重启服务。' : '若发现新版本将自动安装并重启服务。';
+    if (!await confirmAction('更新服务', note + '当前连接可能中断。', install ? '安装并重启' : '检查并更新', false)) return;
+  }
+  const result = await api(action, install ? { version: status.latest } : {});
+  if (!panel.isConnected) return;
+  showUpdate(panel, result);
+}
+
+function serverSettings() {
+  const auth = { off: '未启用', monitor: '仅记录', enforce: '强制执行' }[stats.inbound_auth];
+  return `<section class="stack"><h2>邮件服务</h2><dl class="properties">
+    <dt>运行时间</dt><dd>${Math.floor(stats.uptime / 3600)} 小时 ${Math.floor(stats.uptime / 60) % 60} 分钟</dd>
+    <dt>托管域名</dt><dd>${info.domains.map(esc).join('、')}</dd>
+    <dt>外发方式</dt><dd>${esc(stats.route)}</dd>
+    <dt>入站认证</dt><dd>SPF / DKIM / DMARC · ${auth || '未知'}</dd>
+    <dt>签名域名</dt><dd>${stats.dkim.map(esc).join('、') || '未配置'}</dd></dl>
+    <p class="muted">签名域名仅表示密钥已加载，不代表 DNS 已生效。服务参数在配置文件中修改，重启后生效。</p>
+    <h2>客户端设置</h2>${ports()}</section>`;
+}
+
+let selected = null;
+const userStatus = u => u.disabled ? '<span class="warn">已停用</span>' : '<span class="good">正常</span>';
+const jobStatus = job => job.next ? '待投递' : '<span class="warn">已暂停</span>';
+const role = u => u.admin ? '管理员' : '普通用户';
+const rowKey = row => page === 'users' ? row.email : row.id;
+function adminRow(row) {
+  const user = page === 'users';
+  const index = stats[page].indexOf(row);
+  const active = rowKey(row) === selected;
+  const label = user ? row.name || row.email : row.to;
+  const secondary = user ? row.name && row.email : row.from;
+  return `<tr class="${active ? 'selected' : ''}">
+    <td><button type="button" data-act="detail" data-arg="${index}" aria-expanded="${active}" aria-controls="record">${esc(label)}</button>
+      ${secondary ? `<small>${esc(secondary)}</small>` : ''}</td>
+    <td>${user ? userStatus(row) : jobStatus(row)}</td>
+    ${user ? `<td class="secondary">${role(row)}</td>
+      <td class="secondary numeric">${size(row.used)}</td><td class="secondary numeric">${row.count}</td>
+      <td>${btn('edit', '', '编辑', '', index)}</td>` :
+    `<td class="secondary numeric">${row.tries}</td><td class="secondary">${row.next ? stamp(row.next) : '—'}</td>
+      <td>${btn('retry', '', '重试', '', index)}</td>`}</tr>`;
+}
+function detailContent(row, index) {
+  const user = page === 'users';
+  const header = `<div class="dialog-title"><h2>${user ? '用户详情' : '投递详情'}</h2>${ib('close-detail', 'x', '关闭详情')}</div>`;
+  if (user) {
+    return `${header}<dl class="properties"><dt>邮箱</dt><dd>${esc(row.email)}</dd>
+      <dt>显示名称</dt><dd>${esc(row.name || '—')}</dd>
+      <dt>角色</dt><dd>${role(row)}</dd><dt>状态</dt><dd>${userStatus(row)}</dd>
+      <dt>邮件数</dt><dd>${row.count}</dd>
+      <dt>别名</dt><dd>${row.aliases.map(esc).join('、') || '无'}</dd></dl>
+      ${meter(row)}${btn('edit', 'write', '编辑用户', '', index)}`;
+  }
+  return `${header}<dl class="properties">
+    <dt>收件人</dt><dd>${esc(row.to)}</dd><dt>发件人</dt><dd>${esc(row.from)}</dd>
+    <dt>状态</dt><dd>${jobStatus(row)}</dd><dt>重试次数</dt><dd>${row.tries}</dd>
+    <dt>下次投递</dt><dd>${row.next ? stamp(row.next) : '—'}</dd></dl>
+    ${row.error ? `<p class="error">${esc(row.error)}</p>` : ''}
+    <div class="actions">${btn('retry', 'refresh', '重试', '', index)}${btn('cancel', '', '取消投递', 'error', index)}</div>`;
+}
+let tableScroll = 0;
+function closeDetail(restore = true) {
+  selected = null;
+  const panel = $('.detail');
+  panel.hidden = true;
+  panel.replaceChildren();
+  const origin = $('[data-act="detail"][aria-expanded="true"]');
+  origin?.setAttribute('aria-expanded', 'false');
+  origin?.closest('tr').classList.remove('selected');
+  if (origin && restore) {
+    origin.focus({ preventScroll: true });
+    window.scrollTo(0, tableScroll);
+  }
+}
+function openDetail(index) {
+  const row = stats[page][index];
+  if (selected === rowKey(row)) return closeDetail();
+  tableScroll = window.scrollY;
+  closeDetail(false);
+  selected = rowKey(row);
+  const origin = $(`[data-act="detail"][data-arg="${index}"]`);
+  origin.setAttribute('aria-expanded', 'true');
+  origin.closest('tr').classList.add('selected');
+  renderDetail(row);
+  $('[data-act="close-detail"]').focus({ preventScroll: true });
+  if (narrow.matches) $('.detail').scrollIntoView({ block: 'start' });
+}
+function renderDetail(row) {
+  const panel = $('.detail');
+  panel.hidden = false;
+  panel.innerHTML = `<div class="stack">${detailContent(row, stats[page].indexOf(row))}</div>`;
+}
+
+function renderAdmin() {
+  const { users, jobs } = stats;
+  const tiles = [['邮箱账户', users.length], ['存储邮件', users.reduce((n, u) => n + u.count, 0)],
+    ['已用空间', size(users.reduce((n, u) => n + u.used, 0))], ['待投递', jobs.length]];
+  const metrics = $('.metrics');
+  metrics.hidden = false;
+  metrics.innerHTML = tiles.map(([title, value]) => `<div><dt>${title}</dt><dd>${value}</dd></div>`).join('');
+  const panel = $('.detail');
+  panel.id = 'record';
+  $('.pages').hidden = true;
+  $('.tools').hidden = page === 'server';
+  if (page === 'server') {
+    $('.rows').innerHTML = serverSettings();
+    panel.hidden = false;
+    panel.innerHTML = '<section class="stack" id="software-update"></section>';
+    showUpdate($('#software-update'), stats.update);
+    return;
+  }
+  const user = page === 'users';
+  const options = user ? [['active', '正常'], ['disabled', '已停用']] : [['active', '待投递'], ['disabled', '已暂停']];
+  redraw($('.tools'), tabs([['', '全部'], ...options]));
+  const needle = query.toLowerCase();
+  const results = stats[page].filter(row => {
+    const inactive = user ? row.disabled : !row.next;
+    if (filter && (filter === 'disabled') !== inactive) return false;
+    const fields = user ? [row.name, row.email, ...row.aliases] : [row.from, row.to];
+    return !needle || fields.some(value => value?.toLowerCase().includes(needle));
+  });
+  if (offset >= results.length) offset = Math.max(0, Math.ceil(results.length / PAGE_SIZE) - 1) * PAGE_SIZE;
+  const slice = results.slice(offset, offset + PAGE_SIZE);
+  const headers = user ? '<th class="secondary">角色</th><th class="secondary numeric">已用空间</th><th class="secondary numeric">邮件数</th>'
+    : '<th class="secondary numeric">重试次数</th><th class="secondary">下次投递</th>';
+  const filtered = !!(query || filter);
+  const html = slice.length ? `<table><thead><tr><th>${user ? '用户' : '收件人'}</th><th>状态</th>${headers}<th>操作</th></tr></thead>
+    <tbody>${slice.map(adminRow).join('')}</tbody></table>`
+    : empty(filtered ? '没有匹配结果' : user ? '暂无用户' : '暂无待投递邮件', filtered);
+  redraw($('.rows'), html);
+  pagination(results.length, slice.length);
+  const row = slice.find(row => rowKey(row) === selected);
+  if (row) renderDetail(row);
+  else closeDetail(false);
+}
+
+function editUser(index) {
+  const u = index === '' ? null : stats.users[+index];
+  const body = field('邮箱地址', 'email', u?.email, 'email', u ? 'readonly' : 'required')
+    + field('显示名称', 'name', u?.name)
+    + field(u ? '重设密码（留空不修改）' : '初始密码（至少 10 位）', 'password', '', 'password',
+      (u ? '' : 'required ') + 'minlength="10" autocomplete="new-password"')
+    + field('邮箱配额（MB）', 'quota_mb', u?.quota_mb || 1024, 'number', 'min="1" max="1000000" required')
+    + field('邮箱别名（用逗号分隔）', 'aliases', (u?.aliases || []).join(', '))
+    + `<div class="actions"><label><input type="checkbox" name="admin" ${u?.admin ? 'checked' : ''}>管理员</label>
+      <label><input type="checkbox" name="disabled" ${u?.disabled ? 'checked' : ''}>停用账户</label></div>`;
+  const remove = u?.disabled ? btn('remove', '', '永久删除', 'error first', index) : '';
+  modal(u ? '编辑用户' : '添加用户', body, remove + saveFooter(), async data => {
+    data.quota_mb = Number(data.quota_mb);
+    data.disabled = !!data.disabled;
+    data.admin = !!data.admin;
+    await api(u ? 'edit' : 'create', data);
+    dialog.close();
+    toast('用户信息已保存');
+    await refresh();
+  });
+}
+
+function formError(form, message) {
+  const error = $('.form-error', form);
+  const field = form.id === 'login' ? form.elements.password :
+    message.startsWith('请至少填写') ? form.elements.to : null;
+  if (field && message) {
+    const label = field.closest('label');
+    label.after(error);
+    error.id = 'field-error';
+    field.setAttribute('aria-describedby', error.id);
+  }
+  error.textContent = message;
+  error.hidden = !message;
+}
+
+document.addEventListener('submit', async e => {
+  const form = e.target;
+  if (form.method === 'dialog') return;
+  e.preventDefault();
+  if (form.matches('.search')) return searchChanged(true);
+  if (form.getAttribute('aria-busy') === 'true') return;
+  const data = Object.fromEntries(new FormData(form));
+  const controls = $$('input,button,textarea,select', form).filter(control => !control.disabled);
+  form.setAttribute('aria-busy', 'true');
+  controls.forEach(control => { control.disabled = true; });
+  formError(form, '');
+  try {
+    if (form.id === 'login') {
+      await api('login', data);
+      await boot();
+    } else if (onSubmit) await onSubmit(data, e.submitter);
+  } catch (err) {
+    if (form.isConnected) formError(form, err.message);
+  } finally {
+    controls.forEach(control => { control.disabled = false; });
+    form.removeAttribute('aria-busy');
+    if (form.isConnected && !$('.form-error', form).hidden) {
+      ($('[aria-describedby="field-error"]', form) || e.submitter)?.focus();
+    }
+  }
 });
-boot().catch(e=>{if(!$('#login')){login();error(e)}});
+document.addEventListener('change', e => {
+  const target = e.target;
+  if (!list || (target.id !== 'all' && !target.dataset.pick)) return;
+  if (target.id === 'all') {
+    chosen.clear();
+    if (target.checked) for (const m of list.items) chosen.add(m.uid);
+  } else if (target.checked) chosen.add(+target.dataset.pick);
+  else chosen.delete(+target.dataset.pick);
+  renderMail();
+});
+document.addEventListener('keydown', e => {
+  if (dialog.open || confirmBox.open || e.key !== 'Escape') return;
+  if ($('.expanded')) menu(false);
+  else if (opened) backToList();
+  else if (selected !== null) closeDetail();
+});
+
+async function perform(act, arg, button) {
+  const ids = current ? [current.meta.uid] : [...chosen];
+  switch (act) {
+    case 'boot': return boot();
+    case 'eye': {
+      const input = $('#login [name="password"]');
+      const show = input.type === 'password';
+      input.type = show ? 'text' : 'password';
+      button.title = show ? '隐藏密码' : '显示密码';
+      button.setAttribute('aria-label', button.title);
+      button.setAttribute('aria-pressed', String(show));
+      return;
+    }
+    case 'menu': return menu(!$('.expanded'));
+    case 'profile': menu(false); return profile();
+    case 'settings': return modal('客户端设置', ports());
+    case 'password': return changePassword();
+    case 'logout':
+      await api('logout');
+      location.replace(location.pathname);
+      return;
+    case 'navigate': return navigate(arg);
+    case 'refresh': return refresh();
+    case 'filter':
+      filter = arg;
+      return searchChanged(true);
+    case 'clear':
+      clearFilter();
+      $('#query').focus();
+      return;
+    case 'prev': case 'next':
+      offset += act === 'next' ? PAGE_SIZE : -PAGE_SIZE;
+      chosen.clear();
+      window.scrollTo(0, 0);
+      $('.heading h1').focus({ preventScroll: true });
+      if (admin) {
+        closeDetail(false);
+        renderAdmin();
+        return;
+      }
+      list = null;
+      $('.rows').replaceChildren();
+      $('.pages').replaceChildren();
+      renderTools();
+      return refresh();
+    case 'back': return backToList();
+    case 'retry-read': return openMessage(opened);
+    case 'draft': return openDraft(+button.dataset.mail);
+    case 'star': case 'unstar': return change(act, [+arg]);
+    case 'seen': case 'unread': return change(act, ids);
+    case 'archive': return change('move', ids, 'Archive');
+    case 'trash':
+      if ((current?.meta.folder || box) !== 'Trash') return change('move', ids, 'Trash');
+      if (await confirmAction('永久删除邮件', `将从已删除文件夹中永久删除所选的 ${ids.length} 封邮件。此操作不可撤销。`, '永久删除')) {
+        return change('delete', ids);
+      }
+      return;
+    case 'move': return moveMail(ids);
+    case 'edit-folder': return editFolder(box);
+    case 'folder': menu(false); return editFolder('');
+    case 'drop-folder':
+      if (await confirmAction('删除文件夹', '仅可删除空文件夹，删除后无法恢复。', '删除文件夹')) {
+        await api('folder', { old: arg });
+        dialog.close();
+        navigate('INBOX');
+      }
+      return;
+    case 'compose': case 'reply': case 'forward': menu(false); return compose(act);
+    case 'cc': {
+      const copies = $('#copies');
+      copies.hidden = !copies.hidden;
+      button.setAttribute('aria-expanded', String(!copies.hidden));
+      if (!copies.hidden) $('input', copies).focus();
+      return;
+    }
+    case 'attach': return $('#upload').click();
+    case 'close': return closeDialog();
+    case 'detail': return openDetail(+arg);
+    case 'close-detail': return closeDetail();
+    case 'new': case 'edit': return editUser(arg);
+    case 'remove':
+      if (await confirmAction('永久删除用户', '将删除此停用账户及其全部邮件。此操作不可撤销。', '永久删除')) {
+        await api('remove', { email: stats.users[+arg].email });
+        dialog.close();
+        await refresh();
+      }
+      return;
+    case 'retry': case 'cancel': {
+      const job = stats.jobs[+arg];
+      if (act === 'cancel' && !await confirmAction('取消投递', '将从队列中移除此项，不再尝试投递。', '取消投递')) return;
+      await api(act, { id: job.id });
+      await refresh();
+      return;
+    }
+    case 'check-update': case 'install-update': return requestUpdate(act);
+  }
+}
+
+document.addEventListener('click', async e => {
+  const link = e.target.closest('a[data-mail]');
+  if (link && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0) {
+    e.preventDefault();
+    enterMessage(+link.dataset.mail);
+    return;
+  }
+  const button = e.target.closest('[data-act]');
+  if (!button || button.ariaBusy === 'true' || button.disabled) return;
+  button.setAttribute('aria-busy', 'true');
+  try {
+    await perform(button.dataset.act, button.dataset.arg || '', button);
+  } catch (err) {
+    if (me) toast(err.message, true);
+  } finally {
+    button.removeAttribute('aria-busy');
+  }
+});
+
+history.scrollRestoration = 'manual';
+boot();
