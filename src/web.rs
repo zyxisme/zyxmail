@@ -350,6 +350,12 @@ async fn dispatch(a: &App, ip: IpAddr, u: &User, act: &str, p: Value) -> Result<
             })?;
         }
         _ if !u.admin => bail!("需要管理员权限"),
+        "update-status" => return Ok(a.updates.status()),
+        "check-update" | "install-update" => {
+            a.updates
+                .request((act == "install-update").then(|| strval(&p, "version")))?;
+            return Ok(a.updates.status());
+        }
         "admin" => {
             let users = a.db.users()?.iter().map(public).collect::<Vec<_>>();
             let jobs = a.db.jobs()?;
@@ -361,7 +367,7 @@ async fn dispatch(a: &App, ip: IpAddr, u: &User, act: &str, p: Value) -> Result<
                 "仅本地域"
             };
             return Ok(
-                json!({"health":a.health.metrics(),"users":users,"jobs":jobs,"uptime":now()-a.started,"route":route,
+                json!({"update":a.updates.status(),"health":a.health.metrics(),"users":users,"jobs":jobs,"uptime":now()-a.started,"route":route,
                 "inbound_auth":a.cfg.mail_auth.inbound,"dkim":a.mail_auth.signing_domains()}),
             );
         }

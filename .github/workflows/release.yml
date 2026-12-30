@@ -39,6 +39,7 @@ jobs:
           set -euo pipefail
           mkdir -p dist
           cp target/x86_64-unknown-linux-musl/release/zyxmail dist/zyxmail-linux-x86_64
+          test "$RELEASE_TAG" = "v$(dist/zyxmail-linux-x86_64 --version)"
           cp README.md dist/README.md
           archive="zyxmail-${RELEASE_TAG}-linux-x86_64.tar.gz"
           tar -C dist -czf "dist/${archive}" zyxmail-linux-x86_64 README.md

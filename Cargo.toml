@@ -5,6 +5,11 @@ edition = "2024"
 description = "Single-binary SMTP, IMAP, POP3 and webmail server"
 
 [dependencies]
+flate2 = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+semver = "1"
+tar = { version = "0.4", default-features = false }
+tempfile = "3"
 object_store = { version = "0.12", features = ["aws"] }
 r2d2 = "0.8"
 r2d2_postgres = "0.18"

@@ -200,6 +200,41 @@ async function send(data,save){
  const r=await api(save?'draft':'send',data);
  dirty=false;dialog.close();toast(save?'草稿已保存':r.queued?'已提交，外部邮件排队投递中':'邮件已送达');files=[];await refresh();
 }
+
+// Version checks and installs run on the server, never in the browser.
+function updateCard(s){
+ const busy=s.phase==='checking'||s.phase==='installing';
+ const enabled=s.mode!=='off'&&s.phase!=='unavailable';
+ const modes={off:'已关闭',check:'仅检查',manual:'确认后安装',auto:'自动安装'};
+ const phases={idle:'等待首次检查',unavailable:'此构建未指定发布仓库或平台不受支持',checking:'正在检查稳定版…',current:'无需更新',available:'发现新版本',installing:'正在校验并安装，服务将重启…',check_failed:'检查失败，请稍后重试',install_failed:'更新失败，保留原版本，请检查安装权限和发布包'};
+ const note=s.mode==='off'?'如需启用，请在服务配置中设置 update_mode 并重启。':phases[s.phase];
+ const action=s.mode==='auto'?'检查并更新':'检查更新';
+ return '<div class="row update-title"><strong>软件更新</strong><span class="muted">'+modes[s.mode]+'</span></div>'+
+  '<div>当前版本 v'+esc(s.current)+(s.latest?' · 最新稳定版 v'+esc(s.latest):'')+'</div>'+
+  '<div role="status">'+note+'</div>'+
+  (s.checked_at?'<small>上次检查：'+esc(new Date(s.checked_at*1000).toLocaleString())+'</small>':'')+
+  (enabled&&!busy?'<div class="row update-actions">'+btn('check-update','refresh',action)+
+   (s.mode==='manual'&&s.phase==='available'?btn('install-update','','安装并重启','primary'):'')+'</div>':'');
+}
+function showUpdate(box,s){
+ if(!box?.isConnected)return;
+ box.innerHTML=updateCard(s);
+ box.dataset.version=s.latest||'';
+ box.dataset.mode=s.mode;
+ if(s.phase!=='checking'&&s.phase!=='installing')return;
+ setTimeout(async()=>{
+  if(!box.isConnected)return;
+  try{showUpdate(box,await api('update-status'))}
+  catch{if(box.isConnected)box.textContent='连接中断，服务可能正在重启，请稍后刷新。'}
+ },2000)
+}
+async function requestUpdate(action){
+ const box=document.querySelector('#software-update');
+ const install=action==='install-update';
+ if((install||box.dataset.mode==='auto')&&!confirm((install?'安装 v'+box.dataset.version:'若发现新版本将自动安装')+' 并重启服务，连接可能中断。是否继续？'))return;
+ const s=await api(action,install?{version:box.dataset.version}:{});
+ showUpdate(box,s)
+}
 async function dashboard(){
  stats=await api('admin');sidebar();
  const users=stats.users,total=users.reduce((s,u)=>s+u.used,0),messages=users.reduce((s,u)=>s+u.count,0);
@@ -220,9 +255,11 @@ async function dashboard(){
    <div>入站 SPF / DKIM / DMARC：${auth||'未知'}</div>
    <div>外发 DKIM 签名域名：${stats.dkim.map(esc).join('、')||'未配置'}</div>
    <div>运行时间：${Math.floor(stats.uptime/3600)} 小时 ${Math.floor(stats.uptime/60)%60} 分钟</div>
-   <small>服务参数由服务器配置文件管理，修改后重启生效。签名域名仅表示密钥已加载，不代表 DNS 已生效。</small></div></section>`
+   <small>服务参数由服务器配置文件管理，修改后重启生效。签名域名仅表示密钥已加载，不代表 DNS 已生效。</small></div></section>
+   <section class="card"><div class="stack" id="software-update"></div></section>`
  }
  $('.admin').innerHTML=html;
+ showUpdate(document.querySelector('#software-update'),stats.update);
  if($('#find'))$('#find').oninput=e=>$$('tbody tr').forEach(r=>r.hidden=!r.firstChild.textContent.toLowerCase().includes(e.target.value.trim().toLowerCase()))
 }
 function edit(email){
@@ -279,6 +316,7 @@ document.addEventListener('click',e=>{
  case 'settings':modal('客户端设置',ports());break;
  case 'password':modal('修改密码',input('原密码','current','','password','required autocomplete="current-password"')+input('新密码','password','','password','minlength="10" required autocomplete="new-password"'),submitBtn(),async p=>{await api('password',p);dialog.close();login();toast('已更新，请重新登录')});break;
  case 'open':await openFolder(arg);break;
+ case 'check-update':case 'install-update':await requestUpdate(act);break;
  case 'refresh':await (admin?dashboard():refresh());toast('已刷新');break;
  case 'read':await read(+arg);break;
  case 'back':placeholder();renderList();break;

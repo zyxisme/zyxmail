@@ -7,6 +7,7 @@ mod outbound;
 mod pop;
 mod smtp;
 mod store;
+mod update;
 mod web;
 mod wire;
 
@@ -41,6 +42,7 @@ pub fn token() -> String {
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Config {
+    update_mode: update::Mode,
     hostname: String,
     domains: Vec<String>,
     data_dir: PathBuf,
@@ -100,6 +102,7 @@ impl Default for Config {
             relay: None,
             mail_auth: mailauth::AuthConfig::default(),
             ha: None,
+            update_mode: update::Mode::Off,
         }
     }
 }
@@ -168,6 +171,7 @@ impl Config {
     }
 }
 struct Server {
+    updates: update::Manager,
     cfg: Config,
     mail_auth: mailauth::MailAuth,
     db: Backend,
@@ -250,10 +254,26 @@ impl Server {
     }
 }
 
+fn main() -> Result<()> {
+    let mut restart = None;
+    let result = run(&mut restart);
+    if let Some(path) = restart {
+        return update::restart(&path);
+    }
+    if result.is_err() && env::args().skip(1).eq(["serve", "--updated"]) {
+        return update::recover();
+    }
+    result
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn run(restart: &mut Option<PathBuf>) -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     let action = args.first().map(String::as_str).unwrap_or("serve");
+    if matches!(action, "--version" | "version" | "check-update" | "update") {
+        ensure!(args.len() == 1, "更新命令不接受额外参数");
+        return update::cli(action).await;
+    }
     let maintenance = matches!(
         action,
         "ha-check" | "ha-import" | "ha-verify" | "ha-export" | "ha-gc"
@@ -262,6 +282,7 @@ async fn main() -> Result<()> {
         println!(
             "zyxmail [serve | init admin@example.test | reset user@example.test | dkim-dns]\nConfig: ZYX_CONFIG or ./zyxmail.toml. init/reset read ZYX_PASSWORD or one line on stdin."
         );
+        println!("版本和更新：--version | check-update | update");
         return Ok(());
     }
     let mut cfg = Config::load().map_err(|_| anyhow::anyhow!("invalid configuration"))?;
@@ -356,7 +377,13 @@ async fn main() -> Result<()> {
     }
     ensure!(!listeners.is_empty(), "no listeners");
     let limit = Arc::new(Semaphore::new(cfg.connections));
+    let (updates, requests) = update::Manager::new(
+        cfg.update_mode,
+        db.shared(),
+        args.get(1).is_some_and(|s| s == "--recovered"),
+    );
     let app = Arc::new(Server {
+        updates,
         cfg,
         mail_auth,
         db,
@@ -403,10 +430,17 @@ async fn main() -> Result<()> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut term = signal(SignalKind::terminate())?;
     let mut reload = signal(SignalKind::hangup())?;
+    let updates = app.updates.monitor(requests);
+    tokio::pin!(updates);
     loop {
         tokio::select! {
+            biased;
             _=term.recv()=>break,
             _=tokio::signal::ctrl_c()=>break,
+            path = &mut updates => {
+                *restart = Some(path);
+                break;
+            },
             _=reload.recv()=>{
                 match app.cfg.tls() {
                     Ok(replacement)=>*app.tls.write().unwrap()=replacement,

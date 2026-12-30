@@ -220,3 +220,6 @@ dialog .cardhead{border-bottom:1px solid var(--line);padding:15px 23px}
  .letter .pick{display:grid;width:16px}
  .letter .ava{display:none}
 }
+.update-title{justify-content:space-between}
+.update-title,.update-actions{flex-wrap:wrap}
+#software-update{overflow-wrap:anywhere}
