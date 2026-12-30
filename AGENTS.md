@@ -7,7 +7,7 @@
 
 ## 最近一次工作
 
-已补充项目入口文档、发布流程文档和 GitHub Actions CI/Release 工作流；本机 `cargo fmt --check`、`cargo test --locked`、`cargo build --locked --release` 及差异空白检查均通过。首个版本标签和 GitHub Release 尚待提交改动后创建。此前本机高可用隔离演练结论仍有效：对象服务为测试替身，真实三区环境尚未放行，不能据此判定正式恢复目标达标。
+已补充项目入口文档、发布流程文档和 GitHub Actions CI/Release 工作流；本机 `cargo fmt --check`、`cargo test --locked`、`cargo build --locked --release` 及差异空白检查均通过。`v0.1.0` 标签已推送，工作流已修正为安装 musl 目标并支持按既有标签手动运行，首个 GitHub Release 尚待远端工作流完成。此前本机高可用隔离演练结论仍有效：对象服务为测试替身，真实三区环境尚未放行，不能据此判定正式恢复目标达标。
 
 ## 本次确认的长期约束
 

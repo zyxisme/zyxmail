@@ -5,6 +5,11 @@ on:
     tags:
       - 'v*.*.*'
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing version tag to build'
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -12,11 +17,14 @@ permissions:
 jobs:
   release:
     runs-on: ubuntu-24.04
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
     steps:
       - name: Check out tagged source
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -32,7 +40,7 @@ jobs:
           mkdir -p dist
           cp target/x86_64-unknown-linux-musl/release/zyxmail dist/zyxmail-linux-x86_64
           cp README.md dist/README.md
-          archive="zyxmail-${GITHUB_REF_NAME}-linux-x86_64.tar.gz"
+          archive="zyxmail-${RELEASE_TAG}-linux-x86_64.tar.gz"
           tar -C dist -czf "dist/${archive}" zyxmail-linux-x86_64 README.md
           sha256sum "dist/${archive}" > "dist/${archive}.sha256"
       - name: Create GitHub Release
@@ -40,9 +48,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          archive="dist/zyxmail-${GITHUB_REF_NAME}-linux-x86_64.tar.gz"
-          gh release create "${GITHUB_REF_NAME}" \
+          archive="dist/zyxmail-${RELEASE_TAG}-linux-x86_64.tar.gz"
+          gh release create "${RELEASE_TAG}" \
             --verify-tag \
-            --title "ZyxMail ${GITHUB_REF_NAME}" \
+            --title "ZyxMail ${RELEASE_TAG}" \
             --generate-notes \
             "${archive}" "${archive}.sha256"
